@@ -356,6 +356,14 @@ class WhisperEngine:
         if len(audio_data) == 0:
             return ""
 
+        # Auto-fetch personal dictionary initial prompt if not explicitly passed
+        if initial_prompt is None:
+            try:
+                from voice_profile import VoiceProfileManager
+                initial_prompt = VoiceProfileManager.get_instance().get_initial_prompt()
+            except Exception:
+                initial_prompt = None
+
         cfg = load_config()
         active_mode = (engine_mode or getattr(self, "engine_mode", None) or cfg.get("engine_mode", "groq")).lower()
         groq_key = (getattr(self, "groq_api_key", "") or cfg.get("groq_api_key", "")).strip()

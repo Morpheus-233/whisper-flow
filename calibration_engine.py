@@ -251,6 +251,14 @@ def auto_register_misheard_pairs(
         target = strip_punctuation(pair.get("target", ""))
         if not heard or not target:
             continue
+        # Protect profile from synthetic benchmark / calibration dummy keys
+        if (
+            heard.startswith("misheard_")
+            or "target_t" in target.lower()
+            or "target_t" in heard
+            or any(marker in heard for marker in ["_1792", "_1793"])
+        ):
+            continue
         if existing_lower.get(heard) != target:
             profile_mgr.add_replacement(heard, target)
             existing_lower[heard] = target

@@ -8,12 +8,13 @@ def clean_speech_retractions(text: str) -> str:
       'let us meet on wednesday no wait let us meet on monday' -> 'let us meet on monday'
       'send it to rahul actually send it to priya' -> 'send it to priya'
       'kal subah 4 baje nahi wait 5 baje' -> 'kal subah 5 baje'
+      'meet at 4am no no no 6am' -> 'meet at 6am'
     """
     if not text:
         return ""
 
     # Split markers for verbal self-corrections
-    retraction_pattern = r'\b(?:no\s+wait|wait\s+no|scratch\s+that|sorry\s+i\s+mean|nahi\s+wait|ruko\s+nahi|nah\s+wait|actually\s+wait|wait\s+actually)\b'
+    retraction_pattern = r'\b(?:no\s+no(?:\s+no)+|no\s+wait|wait\s+no|scratch\s+that|sorry\s+i\s+mean|nahi\s+wait|ruko\s+nahi|nah\s+wait|actually\s+wait|wait\s+actually|no\s+actually|or\s+rather)\b'
     parts = re.split(retraction_pattern, text, flags=re.IGNORECASE)
     if len(parts) > 1:
         # Check if user retracted and stated a corrected thought
@@ -26,7 +27,6 @@ def clean_speech_retractions(text: str) -> str:
             first_tokens = first_part.split()
             if len(last_tokens) <= 3 and len(first_tokens) > len(last_tokens):
                 # E.g. "let us meet on wednesday" + "monday" -> "let us meet on monday"
-                # If last token category matches the end of first part
                 return " ".join(first_tokens[:-len(last_tokens)] + last_tokens)
             return last_part
 
@@ -36,6 +36,23 @@ def clean_speech_retractions(text: str) -> str:
     if len(parts_single) > 1 and parts_single[-1].strip():
         return parts_single[-1].strip()
 
+    return text
+
+
+def deduplicate_speech_loops(text: str) -> str:
+    """
+    Removes immediate stutters, repeated phrases, and conversational restarts.
+    Examples:
+      'whisper, whisper model' -> 'whisper model'
+      'in the, in the app' -> 'in the app'
+      'this chat, this chat' -> 'this chat'
+    """
+    if not text:
+        return ""
+    # Deduplicate 2-word stutters with optional comma/pause
+    text = re.sub(r'\b(\w+\s+\w+)\s*(?:,\s*)?\1\b', r'\1', text, flags=re.IGNORECASE)
+    # Deduplicate 1-word stutters with optional comma/pause
+    text = re.sub(r'\b(\w+)\s*(?:,\s*)?\1\b', r'\1', text, flags=re.IGNORECASE)
     return text
 
 
@@ -89,12 +106,14 @@ def clean_speech_text(text: str) -> str:
     # Step 0: Smart retractions
     cleaned = clean_speech_retractions(text.strip())
 
+    # Step 0.5: Deduplicate speech loops & repeated restarts
+    cleaned = deduplicate_speech_loops(cleaned)
+
     # 1. Remove vocal hesitation sounds only
     cleaned = re.sub(r'\b(um+|uh+|er|ah|eh)\b', '', cleaned, flags=re.IGNORECASE)
 
-    # 2. Remove only immediate single-word stutters (e.g. 'the the' -> 'the', 'to to' -> 'to')
-    # Does NOT delete multi-word phrases to ensure zero accidental speech deletion!
-    cleaned = re.sub(r'\b(\w+)\s+\1\b', r'\1', cleaned, flags=re.IGNORECASE)
+    # 2. Re-run deduplication to catch clean stutters after filler removal
+    cleaned = deduplicate_speech_loops(cleaned)
 
     # 3. Clean up spaces and punctuation formatting
     cleaned = re.sub(r'\s+', ' ', cleaned)
@@ -125,6 +144,7 @@ def format_casual_chat(text: str) -> str:
         return ""
 
     cleaned = clean_speech_retractions(text.strip())
+    cleaned = deduplicate_speech_loops(cleaned)
 
     # 1. Protect URLs from punctuation removal
     urls = []

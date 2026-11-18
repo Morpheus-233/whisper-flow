@@ -163,16 +163,26 @@ class VoiceProfileManager:
         Truncates safely within Whisper's context window limit (~224 tokens).
         """
         raw_words = self.get_custom_words()
-        clean_custom = [w.strip() for w in raw_words if str(w).strip()]
-        if not clean_custom:
-            return None
+        clean_custom = [
+            w.strip() for w in raw_words
+            if str(w).strip() and not any(marker in str(w) for marker in ['_1792', '_1793', 'hello world', 'alpha-beta', 'C++ / Rust'])
+        ]
 
         words = list(clean_custom)
         if include_replacements:
             for target in self.get_replacements().values():
                 t_clean = str(target).strip()
-                if t_clean and t_clean not in words:
+                t_lower = t_clean.lower()
+                if (
+                    t_clean
+                    and t_clean not in words
+                    and not t_lower.startswith("target_t")
+                    and not t_lower.startswith("misheard_")
+                ):
                     words.append(t_clean)
+
+        if not words:
+            return None
 
         prefix = "Vocabulary: "
         suffix = "."
@@ -202,13 +212,26 @@ class VoiceProfileManager:
         all_custom = list(self.get_custom_words())
         all_reps = dict(self.get_replacements())
 
-        custom_words = [w.strip() for w in all_custom if w.strip()][:max_custom_words]
-        rep_items = list(all_reps.items())[:max_replacements]
+        custom_words = [
+            w.strip() for w in all_custom
+            if w.strip() and not any(marker in w for marker in ['_1792', '_1793', 'hello world', 'alpha-beta', 'C++ / Rust'])
+        ][:max_custom_words]
+
+        clean_reps = {
+            k: v for k, v in all_reps.items()
+            if not k.startswith('misheard_') and 'target_t' not in v.lower()
+        }
+        rep_items = list(clean_reps.items())[:max_replacements]
 
         xml_parts = []
         if custom_words:
-            words_str = ", ".join(custom_words)
-            xml_parts.append(f"<personal_dictionary>\n{words_str}\n</personal_dictionary>")
+            words_lines = [f'- "{w}"' for w in custom_words]
+            xml_parts.append(
+                f"<personal_dictionary>\n"
+                f"You MUST prioritize and standardize the following terms and names with exact canonical spelling and casing whenever heard or sounded out:\n"
+                + "\n".join(words_lines) + "\n"
+                f"</personal_dictionary>"
+            )
 
         if rep_items:
             reps_lines = [f'- "{h}" -> "{t}"' for h, t in rep_items]
@@ -220,11 +243,11 @@ class VoiceProfileManager:
                 f"</phonetic_memory>"
             )
 
-        prompt_block = "\n\n".join(xml_parts)
+        prompt_block = "\n\n".join(xml_parts) if xml_parts else "None."
 
         return {
-            "phonetic_memory": all_reps,
-            "custom_words": all_custom,
+            "phonetic_memory": clean_reps,
+            "custom_words": custom_words,
             "prompt_block": prompt_block
         }
 
@@ -238,12 +261,35 @@ class VoiceProfileManager:
         if not text:
             return text
 
-        reps = dict(self.get_replacements())
+        reps = {
+            k: v for k, v in self.get_replacements().items()
+            if not k.startswith('misheard_') and 'target_t' not in v.lower()
+        }
+
+        # Auto-expand custom words with lowercase and common transliteration variants
         for word in self.get_custom_words():
             w_clean = str(word).strip()
+            if any(marker in w_clean for marker in ['_1792', '_1793', 'hello world', 'alpha-beta', 'C++ / Rust']):
+                continue
             w_lower = w_clean.lower()
             if w_lower and w_lower not in reps:
                 reps[w_lower] = w_clean
+
+            # Register known transliteration/phonetic variants for key terms
+            if w_lower == "aayush":
+                reps.setdefault("ayush", w_clean)
+            elif w_lower == "somesh":
+                reps.setdefault("somes", w_clean)
+            elif w_lower == "postgresql":
+                reps.setdefault("postgres", w_clean)
+                reps.setdefault("postgre sql", w_clean)
+            elif w_lower == "whisper flow":
+                reps.setdefault("whisperflow", w_clean)
+                reps.setdefault("whisper flo", w_clean)
+            elif w_lower == "betterwispr":
+                reps.setdefault("better whisper", w_clean)
+                reps.setdefault("better wispr", w_clean)
+                reps.setdefault("betterwhisper", w_clean)
 
         if not reps:
             return text
