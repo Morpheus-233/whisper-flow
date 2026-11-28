@@ -7,7 +7,6 @@ block_cipher = None
 
 datas = [
     ('data', 'data'),
-    ('studio', 'studio'),
     ('ui', 'ui'),
     ('assets', 'assets'),
 ]
@@ -44,11 +43,11 @@ hiddenimports = [
     'whisper_engine',
     'paster',
     'text_cleaner',
-    'focus_detector',
+    'pattern_engine',
+    'input_trigger',
     'voice_profile',
     'style_engine',
     'calibration_engine',
-    'studio_server',
 ]
 
 # Collect packages with dynamic native DLLs or generated assets

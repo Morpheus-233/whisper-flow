@@ -1,10 +1,19 @@
-import sys
-import os
 import math
 import ctypes
-from PySide6.QtCore import Qt, QPoint, QTimer, Signal, Slot, QRectF
+from PySide6.QtCore import Qt, QPoint, QPointF, QTimer, Signal, Slot, QRectF
 from PySide6.QtWidgets import QWidget, QMenu, QApplication
-from PySide6.QtGui import QPainter, QColor, QBrush, QPen, QPainterPath, QLinearGradient, QFont
+from PySide6.QtGui import (
+    QPainter,
+    QColor,
+    QBrush,
+    QPen,
+    QPainterPath,
+    QLinearGradient,
+    QRadialGradient,
+    QFont,
+    QGuiApplication,
+    QCursor,
+)
 
 user32 = ctypes.windll.user32
 GWL_EXSTYLE = -20
@@ -21,20 +30,25 @@ STATE_RECORDING = "recording"
 STATE_TRANSCRIBING = "transcribing"
 STATE_PASTED = "pasted"
 
-# Palette: Custom obsidian glass with violet accents for idle, pastel lilac & plum for active bar
-COLOR_BG_LILAC  = QColor("#BEA5BB")    # Soft dusty lilac capsule / cancel button
-COLOR_PURPLE_BTN= QColor("#66326B")    # Royal plum checkmark circle
-COLOR_DARK_PLUM = QColor("#3E2533")    # Waveform bars & X icon
-COLOR_WHITE     = QColor("#FFFFFF")
+# Ultra-Minimal Wispr Flow Matte Obsidian Palette
+COLOR_OBSIDIAN_BG = QColor(9, 9, 12, 246)          # #09090C deep matte obsidian
+COLOR_EMERALD = QColor("#10B981")                  # Minimal pasted emerald accent
+COLOR_WHITE = QColor("#FFFFFF")
+COLOR_WAVE_CENTER = QColor(255, 255, 255, 245)     # Pure crisp white center bars
+COLOR_WAVE_OUTER = QColor(203, 213, 225, 175)      # Subtle tapered outer bars
+COLOR_CANCEL_IDLE = QColor(226, 232, 240, 195)     # Quiet monochrome X on pill hover
+COLOR_CANCEL_HOVER = QColor(248, 113, 113, 240)    # Soft crimson X when directly hovered
+
 
 class FloatingWidget(QWidget):
     toggle_recording_requested = Signal()
     cancel_recording_requested = Signal()
     open_settings_requested = Signal()
-    open_studio_requested = Signal()
+    open_studio_requested = Signal()  # Kept for signal compatibility
     model_changed = Signal(str)
     engine_changed = Signal(str)
     language_changed = Signal(str)
+    style_changed = Signal(str)
     exit_requested = Signal()
     show_requested_from_external = Signal()
 
@@ -44,73 +58,110 @@ class FloatingWidget(QWidget):
         self.audio_engine = audio_engine
         self.current_state = STATE_IDLE
 
-        # Window flags: frameless, always-on-top, tool window
+        # Window flags: frameless, always-on-top, tool window, never steals focus
         self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint | 
-            Qt.WindowType.WindowStaysOnTopHint | 
-            Qt.WindowType.Tool
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setMouseTracking(True)
 
-        # 1. Custom Initial Widget Geometry: Sleek Obsidian Capsule Dock (64x34px)
-        self.dock_w = 64
-        self.dock_h = 34
-        self.dock_radius = 17.0
+        # Ultra-Minimal Wispr Capsule Geometry (96x30px body + 8px shadow margin)
+        self.pill_w = 96
+        self.pill_h = 30
+        self.btn_size = 22
+        self.cap_pad = 4
+        self.pad_x = 8
+        self.pad_y = 8
 
-        # Live Status Badges State
+        self.setFixedSize(self.pill_w + self.pad_x * 2, self.pill_h + self.pad_y * 2)
+
+        # Internal state (settings live in Preferences/Tray, never drawn as text on the pill)
         self.active_engine = self.config.get("engine_mode", "groq")
         self.active_language = self.config.get("language_mode", "hinglish")
-        self.active_style = None
+        self.active_style = self._resolve_initial_style()
+        self.is_hands_free_locked = False
 
-        # 2. Recording State Geometry: 3-Segment Bar from reference image
-        self.btn_size = 38
-        self.pill_w = 98
-        self.pill_h = 38
-        self.gap = 7
-        self.rec_w = self.btn_size + self.gap + self.pill_w + self.gap + self.btn_size  # ~188px
-        self.rec_h = self.btn_size  # 38px
-
-        self.pad_x = 7
-        self.pad_y = 6
-
-        # Start in compact idle dock size
-        self.setFixedSize(self.dock_w + self.pad_x * 2, self.dock_h + self.pad_y * 2)
-
-        # Positioning: clamp safely to visible desktop work area (never behind taskbar)
-        primary = QApplication.primaryScreen()
-        avail = primary.availableGeometry() if primary else QApplication.primaryScreen().geometry()
-        init_x = self.config.get("window_x")
-        init_y = self.config.get("window_y")
-        if init_x is None or init_y is None or not QApplication.screenAt(QPoint(int(init_x), int(init_y))):
-            init_x = avail.x() + avail.width() // 2 - (self.width() // 2)
-            init_y = avail.y() + avail.height() - self.height() - 40
-        else:
-            sc = QApplication.screenAt(QPoint(int(init_x), int(init_y)))
-            s_avail = sc.availableGeometry() if sc else avail
-            init_x = max(s_avail.left() + 10, min(int(init_x), s_avail.right() - self.width() - 10))
-            init_y = max(s_avail.top() + 10, min(int(init_y), s_avail.bottom() - self.height() - 10))
-        self.move(int(init_x), int(init_y))
-
+        # Interactive Hover & Drag Tracking
         self._press_pos = QPoint()
         self._is_potential_drag = False
+        self._hover_zone = None  # "cancel", "center", or None
         self._is_hovered = False
+        self._hover_alpha = 0.0  # Smooth 0.0 -> 1.0 fade for hover-only X cancel
 
-        # Waveform animation
-        self.num_bars = 13
-        self.audio_bars = [0.2] * self.num_bars
+        # Waveform animation (11 crisp centered vertical bars)
+        self.num_bars = 11
+        self.audio_bars = [0.16] * self.num_bars
         self.pulse_phase = 0.0
-        self.spin_angle = 0
 
         self.anim_timer = QTimer(self)
         self.anim_timer.timeout.connect(self._on_animation_tick)
         self.anim_timer.start(33)  # ~30 FPS
 
-        # Ultra-fast auto-reset timer for pasted state (only 280ms quick flash, zero waiting)
+        # Snappy auto-reset timer for pasted state (220ms flash -> STATE_IDLE)
         self.reset_timer = QTimer(self)
         self.reset_timer.setSingleShot(True)
         self.reset_timer.timeout.connect(self._reset_to_idle)
+
+        # Default strictly to bottom-center of the active monitor
+        self.position_bottom_center_active_screen()
+
+    def _resolve_initial_style(self) -> str:
+        try:
+            from voice_profile import VoiceProfileManager
+            s = VoiceProfileManager.get_instance().get_active_style()
+            if s:
+                return str(s).lower()
+        except Exception:
+            pass
+        return str(self.config.get("speech_style", "professional")).lower()
+
+    def position_bottom_center_active_screen(self):
+        """Positions the pill horizontally centered and cleanly above the taskbar on the active screen."""
+        screen = QGuiApplication.screenAt(QCursor.pos())
+        if screen is None:
+            screen = QApplication.primaryScreen()
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        x = avail.x() + (avail.width() - self.width()) // 2
+        y = avail.bottom() - self.height() - 18
+        self.move(int(x), int(y))
+
+    def _left_btn_rect(self) -> QRectF:
+        return QRectF(
+            self.pad_x + self.cap_pad,
+            self.pad_y + (self.pill_h - self.btn_size) / 2.0,
+            self.btn_size,
+            self.btn_size,
+        )
+
+    def _right_btn_rect(self) -> QRectF:
+        return QRectF(
+            self.pad_x + self.pill_w - self.cap_pad - self.btn_size,
+            self.pad_y + (self.pill_h - self.btn_size) / 2.0,
+            self.btn_size,
+            self.btn_size,
+        )
+
+    def _pill_rect(self) -> QRectF:
+        return QRectF(self.pad_x, self.pad_y, self.pill_w, self.pill_h)
+
+    def _hit_test_zone(self, pos: QPointF):
+        if not self._pill_rect().contains(pos):
+            return None
+
+        # Subtle hover-only cancel zone on the left cap of the pill
+        left_c = self._left_btn_rect().center()
+        hit_r = (self.btn_size / 2.0) + 2.0
+        dx_l = pos.x() - left_c.x()
+        dy_l = pos.y() - left_c.y()
+        if (dx_l * dx_l + dy_l * dy_l) <= (hit_r * hit_r):
+            return "cancel"
+
+        return "center"
 
     def nativeEvent(self, event_type, message):
         if event_type == b"windows_generic_MSG":
@@ -126,27 +177,30 @@ class FloatingWidget(QWidget):
 
     def enterEvent(self, event):
         self._is_hovered = True
-        self.update()
+        pos = event.position() if hasattr(event, "position") else QPointF(self.mapFromGlobal(QCursor.pos()))
+        self._update_hover_zone(self._hit_test_zone(pos))
+        super().enterEvent(event)
 
     def leaveEvent(self, event):
         self._is_hovered = False
-        self.update()
+        self._update_hover_zone(None)
+        super().leaveEvent(event)
+
+    def _update_hover_zone(self, zone):
+        if zone != self._hover_zone:
+            self._hover_zone = zone
+            if zone == "cancel":
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
+            else:
+                self.setCursor(Qt.CursorShape.ArrowCursor)
+            self.update()
 
     def showEvent(self, event):
         super().showEvent(event)
         self._apply_no_activate()
 
-    def moveEvent(self, event):
-        super().moveEvent(event)
-        try:
-            if hasattr(self, 'config') and self.config is not None:
-                self.config["window_x"] = self.x()
-                self.config["window_y"] = self.y()
-        except Exception:
-            pass
-
     def _apply_no_activate(self):
-        """Prevent window from stealing focus when clicked."""
+        """Prevent window from stealing keyboard focus when shown or clicked."""
         try:
             hwnd = int(self.winId())
             style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
@@ -154,33 +208,35 @@ class FloatingWidget(QWidget):
         except Exception as e:
             print(f"Error setting WS_EX_NOACTIVATE: {e}")
 
+    @Slot(bool)
+    def set_hands_free_locked(self, locked: bool):
+        """Updates hands-free lock visual badge on the pill."""
+        locked_bool = bool(locked)
+        if self.is_hands_free_locked != locked_bool:
+            self.is_hands_free_locked = locked_bool
+            self.update()
+
     def set_state(self, state, message=None):
         old_state = self.current_state
         self.current_state = state
 
-        # Center-anchored seamless resize between idle dock & recording bar
         if state == STATE_IDLE:
-            if old_state != STATE_IDLE:
-                cx = self.x() + self.width() // 2
-                cy = self.y() + self.height() // 2
-                self.setFixedSize(self.dock_w + self.pad_x * 2, self.dock_h + self.pad_y * 2)
-                self.move(cx - self.width() // 2, cy - self.height() // 2)
-            else:
-                self.setFixedSize(self.dock_w + self.pad_x * 2, self.dock_h + self.pad_y * 2)
-        else:
-            if old_state == STATE_IDLE:
-                cx = self.x() + self.width() // 2
-                cy = self.y() + self.height() // 2
-                self.setFixedSize(self.rec_w + self.pad_x * 2, self.rec_h + self.pad_y * 2)
-                self.move(cx - self.width() // 2, cy - self.height() // 2)
-            else:
-                self.setFixedSize(self.rec_w + self.pad_x * 2, self.rec_h + self.pad_y * 2)
+            self.reset_timer.stop()
+            self.is_hands_free_locked = False
+            self._hover_zone = None
+            self._is_hovered = False
+            self._hover_alpha = 0.0
+        elif old_state == STATE_IDLE and state == STATE_RECORDING:
+            self.reset_timer.stop()
+            self.audio_bars = [0.16] * self.num_bars
+            self.position_bottom_center_active_screen()
+        elif state == STATE_RECORDING:
+            self.reset_timer.stop()
 
         self._apply_no_activate()
 
-        # Snappy, instant return to idle (280ms flash, no 2-second delay)
         if state == STATE_PASTED:
-            self.reset_timer.start(280)
+            self.reset_timer.start(220)
 
         self.update()
 
@@ -192,31 +248,43 @@ class FloatingWidget(QWidget):
     @Slot(str, str)
     @Slot(str, str, str)
     def update_status_badges(self, engine: str, language: str = "hinglish", style: str | None = None):
-        """Updates internal status badges (engine, language, style) and repaints dock."""
+        """Updates internal status badges (engine, language, style) without cluttering the pill UI."""
         self.active_engine = engine
         if language is not None:
             self.active_language = language
         if style is not None:
-            self.active_style = style
+            self.active_style = str(style).lower()
         self.update()
 
     def _on_animation_tick(self):
-        self.pulse_phase += 0.12
-        if self.pulse_phase > 2 * math.pi:
-            self.pulse_phase = 0.0
+        if not self.isVisible() and self.current_state == STATE_IDLE:
+            return
+
+        self.pulse_phase += 0.14
+        if self.pulse_phase > 2.0 * math.pi:
+            self.pulse_phase -= 2.0 * math.pi
+
+        # Smooth hover-fade interpolation for subtle hover-only cancel X
+        target_hover = 1.0 if (self._is_hovered and self.current_state == STATE_RECORDING) else 0.0
+        if abs(self._hover_alpha - target_hover) > 0.01:
+            self._hover_alpha += (target_hover - self._hover_alpha) * 0.35
+        else:
+            self._hover_alpha = target_hover
 
         if self.current_state == STATE_RECORDING:
             vol = self.audio_engine.get_current_volume()
+            mid = (self.num_bars - 1) / 2.0
             for i in range(self.num_bars):
-                center_dist = abs(i - (self.num_bars - 1) / 2.0) / ((self.num_bars - 1) / 2.0)
-                taper = max(0.18, 1.0 - (center_dist * 0.72))
-                target = min(1.0, max(0.12, vol * taper * (0.8 + 0.45 * math.sin(self.pulse_phase * 2.5 + i * 0.9))))
-                self.audio_bars[i] = 0.55 * self.audio_bars[i] + 0.45 * target
+                center_dist = abs(i - mid) / mid
+                taper = max(0.22, 1.0 - (center_dist * 0.65))
+                wave_mod = 0.72 + 0.42 * math.sin(self.pulse_phase * 2.6 + i * 0.85)
+                idle_breath = 0.13 + 0.05 * math.sin(self.pulse_phase * 1.4 + i * 0.65)
+                target = min(1.0, max(idle_breath, vol * taper * wave_mod))
+                self.audio_bars[i] = 0.50 * self.audio_bars[i] + 0.50 * target
             self.update()
         elif self.current_state == STATE_TRANSCRIBING:
-            self.spin_angle = (self.spin_angle + 12) % 360
             self.update()
-        elif self.current_state in (STATE_IDLE, STATE_PASTED):
+        elif self.current_state == STATE_PASTED:
             self.update()
 
     def mousePressEvent(self, event):
@@ -228,16 +296,15 @@ class FloatingWidget(QWidget):
             self._show_context_menu(event.globalPosition().toPoint())
 
     def mouseMoveEvent(self, event):
+        self._update_hover_zone(self._hit_test_zone(event.position()))
+
         if (event.buttons() & Qt.MouseButton.LeftButton) and self._is_potential_drag:
             dist = (event.globalPosition().toPoint() - self._press_pos).manhattanLength()
-            if dist > 5:
+            if dist > 6:
                 self._is_potential_drag = False
                 hwnd = int(self.winId())
                 user32.ReleaseCapture()
                 user32.SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0)
-                # Save position
-                self.config["window_x"] = self.x()
-                self.config["window_y"] = self.y()
 
     def mouseReleaseEvent(self, event):
         try:
@@ -247,61 +314,74 @@ class FloatingWidget(QWidget):
         if event.button() == Qt.MouseButton.LeftButton:
             if self._is_potential_drag:
                 self._is_potential_drag = False
-
                 if self.current_state == STATE_IDLE:
-                    # Clicking the custom dock starts recording instantly!
                     self.toggle_recording_requested.emit()
                 else:
-                    # In recording state:
-                    click_x = event.position().x() - self.pad_x
-                    left_edge = self.btn_size
-                    right_edge = self.btn_size + self.gap + self.pill_w
-
-                    if click_x <= left_edge:
-                        # [X] button clicked: cancel recording immediately (0ms delay)
+                    zone = self._hit_test_zone(event.position())
+                    if zone == "cancel":
                         self.cancel_recording_requested.emit()
-                    elif click_x >= right_edge:
-                        # [✓] button clicked: finish and paste
-                        self.toggle_recording_requested.emit()
-                    else:
-                        # Center waveform clicked: finish and paste
+                    elif zone in ("done", "center"):
                         self.toggle_recording_requested.emit()
 
     def _show_context_menu(self, pos):
         menu = QMenu(self)
         menu.setStyleSheet("""
             QMenu {
-                background-color: #12131d;
-                color: #e2e8f0;
+                background-color: #0B0D14;
+                color: #F1F5F9;
                 border: 1px solid rgba(255, 255, 255, 0.14);
-                border-radius: 8px;
+                border-radius: 10px;
                 padding: 6px;
                 font-family: 'Segoe UI', sans-serif;
                 font-size: 13px;
             }
             QMenu::item {
                 padding: 6px 20px;
-                border-radius: 4px;
+                border-radius: 6px;
             }
             QMenu::item:selected {
-                background-color: #66326b;
-                color: white;
+                background-color: #4F46E5;
+                color: #FFFFFF;
             }
             QMenu::separator {
                 height: 1px;
-                background-color: rgba(255, 255, 255, 0.1);
+                background-color: rgba(255, 255, 255, 0.10);
                 margin: 4px 8px;
             }
         """)
 
+        # Speech Style submenu (Professional & Casual only)
+        from voice_profile import VoiceProfileManager
+        profile_mgr = VoiceProfileManager.get_instance()
+        raw_style = (self.active_style or profile_mgr.get_active_style() or "professional").lower()
+        cur_style = "casual" if raw_style == "casual" else "professional"
+
+        style_menu = menu.addMenu(f"Style: {'Casual' if cur_style == 'casual' else 'Professional'}")
+        style_menu.setStyleSheet(menu.styleSheet())
+        for label, key in [("Professional", "professional"), ("Casual", "casual")]:
+            act = style_menu.addAction(label)
+            if key == cur_style:
+                act.setIconText("✓")
+
+            def _make_style_handler(s_key=key):
+                def _h():
+                    profile_mgr.set_active_style(s_key)
+                    self.active_style = s_key
+                    self.style_changed.emit(s_key)
+                    self.update()
+                return _h
+
+            act.triggered.connect(_make_style_handler(key))
+
         # Engine submenu
-        cur_engine = (getattr(self, 'active_engine', None) or self.config.get('engine_mode', 'groq')).lower()
+        cur_engine = (getattr(self, "active_engine", None) or self.config.get("engine_mode", "groq")).lower()
         engine_menu = menu.addMenu(f"Engine: {'Groq Cloud' if cur_engine != 'local' else 'Local CPU'}")
         engine_menu.setStyleSheet(menu.styleSheet())
         for e_label, e_key in [("Groq Cloud (0% CPU)", "groq"), ("Local CPU (int8 Offline)", "local")]:
             act = engine_menu.addAction(e_label)
             if e_key == cur_engine:
                 act.setIconText("✓")
+
             def _make_e_handler(k=e_key):
                 def _h():
                     self.active_engine = k
@@ -309,16 +389,20 @@ class FloatingWidget(QWidget):
                     self.engine_changed.emit(k)
                     self.update()
                 return _h
+
             act.triggered.connect(_make_e_handler(e_key))
 
         # Language submenu
-        cur_lang = (getattr(self, 'active_language', None) or self.config.get('language_mode', 'hinglish')).lower()
-        lang_menu = menu.addMenu(f"Language: {'Hinglish' if cur_lang in ('hinglish', 'hi-en', 'hi') else 'English'}")
+        cur_lang = (getattr(self, "active_language", None) or self.config.get("language_mode", "hinglish")).lower()
+        lang_menu = menu.addMenu(
+            f"Language: {'Hinglish' if cur_lang in ('hinglish', 'hi-en', 'hi') else 'English'}"
+        )
         lang_menu.setStyleSheet(menu.styleSheet())
         for l_label, l_key in [("Hinglish (Hindi + English)", "hinglish"), ("English Only", "en")]:
             act = lang_menu.addAction(l_label)
             if l_key == cur_lang:
                 act.setIconText("✓")
+
             def _make_l_handler(k=l_key):
                 def _h():
                     self.active_language = k
@@ -326,44 +410,10 @@ class FloatingWidget(QWidget):
                     self.language_changed.emit(k)
                     self.update()
                 return _h
+
             act.triggered.connect(_make_l_handler(l_key))
 
-        # Model submenu (fastest models only: base.en ~50ms, base ~60ms)
-        model_menu = menu.addMenu(f"Model: {self.config.get('model_name', 'base.en')}")
-        model_menu.setStyleSheet(menu.styleSheet())
-        fast_models = [
-            ("base.en - Fast English (~50ms)", "base.en"),
-            ("base - Fast Multilingual (~60ms)", "base")
-        ]
-        for m_label, m_val in fast_models:
-            act = model_menu.addAction(m_label)
-            if m_val == self.config.get("model_name"):
-                act.setIconText("✓")
-            act.triggered.connect(lambda checked=False, model=m_val: self.model_changed.emit(model))
-
-        # Speech Style submenu
-        from voice_profile import VoiceProfileManager
-        profile_mgr = VoiceProfileManager.get_instance()
-        cur_style = profile_mgr.get_active_style()
-        style_menu = menu.addMenu(f"Style: {cur_style.capitalize()}")
-        style_menu.setStyleSheet(menu.styleSheet())
-        styles = [
-            ("Professional / Executive", "professional"),
-            ("Casual Chat", "casual"),
-            ("Developer / Code", "code"),
-            ("Raw Cleaned", "raw"),
-            ("Custom Persona", "custom")
-        ]
-        for label, key in styles:
-            act = style_menu.addAction(label)
-            if key == cur_style:
-                act.setIconText("✓")
-            act.triggered.connect(lambda checked=False, s=key: profile_mgr.set_active_style(s))
-
         menu.addSeparator()
-
-        studio_action = menu.addAction("Web Voice Studio (100 Sentences)...")
-        studio_action.triggered.connect(lambda: QTimer.singleShot(0, self.open_studio_requested.emit))
 
         settings_action = menu.addAction("Preferences & Microphone...")
         settings_action.triggered.connect(lambda: QTimer.singleShot(0, self.open_settings_requested.emit))
@@ -376,140 +426,113 @@ class FloatingWidget(QWidget):
         user32.ReleaseCapture()
         menu.exec(pos)
 
+    def _blend_color(self, c1: QColor, c2: QColor, t: float) -> QColor:
+        t = max(0.0, min(1.0, t))
+        return QColor(
+            int(c1.red() + (c2.red() - c1.red()) * t),
+            int(c1.green() + (c2.green() - c1.green()) * t),
+            int(c1.blue() + (c2.blue() - c1.blue()) * t),
+            int(c1.alpha() + (c2.alpha() - c1.alpha()) * t),
+        )
+
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
-        y = self.pad_y
+        pill_rect = self._pill_rect()
+        pill_r = pill_rect.height() / 2.0
+        cy_mid = pill_rect.center().y()
+        cx_mid = pill_rect.center().x()
 
-        if self.current_state == STATE_IDLE:
-            # ─────────────────────────────────────────────────────────────
-            # 1. MINIMAL SLEEK OBSIDIAN CAPSULE DOCK (64x34px)
-            # ─────────────────────────────────────────────────────────────
-            x = self.pad_x
-            dock_rect = QRectF(x, y, self.dock_w, self.dock_h)
-            center = dock_rect.center()
-            cx = center.x()
-            cy = center.y()
+        # ── 1. Clean Soft Elevation Shadow (no double halo rings) ─────────
+        for spread, alpha in ((4.0, 14), (2.0, 26), (0.8, 38)):
+            shadow_rect = pill_rect.adjusted(-spread, -spread + 1.5, spread, spread + 2.0)
+            shadow_path = QPainterPath()
+            shadow_path.addRoundedRect(shadow_rect, pill_r + spread, pill_r + spread)
+            painter.fillPath(shadow_path, QBrush(QColor(0, 0, 0, alpha)))
 
-            # Obsidian glass background with subtle violet gradient
-            bg_color = QColor(14, 15, 24, 244)
-            dock_path = QPainterPath()
-            dock_path.addRoundedRect(dock_rect, self.dock_radius, self.dock_radius)
-            painter.fillPath(dock_path, QBrush(bg_color))
+        # ── 2. Deep Matte Black Capsule Body ──────────────────────────────
+        pill_path = QPainterPath()
+        pill_path.addRoundedRect(pill_rect, pill_r, pill_r)
+        painter.fillPath(pill_path, QBrush(COLOR_OBSIDIAN_BG))
 
-            # Specular luminous rim (glows on hover or breathes gently)
-            pulse = (math.sin(self.pulse_phase) + 1.0) / 2.0
-            border_alpha = int(120 + 80 * pulse) if self._is_hovered else int(65 + 35 * pulse)
-            border_pen = QPen(QColor(168, 85, 247, border_alpha), 1.4)
-            painter.setPen(border_pen)
-            painter.drawPath(dock_path)
+        # Ultra-subtle vertical top specular gradient for glass depth
+        sheen = QLinearGradient(pill_rect.left(), pill_rect.top(), pill_rect.left(), pill_rect.bottom())
+        sheen.setColorAt(0.0, QColor(255, 255, 255, 13))
+        sheen.setColorAt(0.42, QColor(255, 255, 255, 2))
+        sheen.setColorAt(1.0, QColor(0, 0, 0, 14))
+        painter.fillPath(pill_path, QBrush(sheen))
 
-            # Centered Minimalist 3-bar voice emblem: | | |
-            cx_bars = cx
-            bar_w = 2.4
-            bar_gap = 4.5
-            painter.setPen(Qt.PenStyle.NoPen)
-
-            h_center = 14.0 + 1.5 * math.sin(self.pulse_phase * 2)
-            h_outer = 8.5 + 1.0 * math.sin(self.pulse_phase * 2 + 1.0)
-
-            # Center bar (pearl white with violet tint)
-            painter.setBrush(QBrush(QColor(245, 243, 255)))
-            painter.drawRoundedRect(QRectF(cx_bars - bar_w / 2.0, cy - h_center / 2.0, bar_w, h_center), 1.2, 1.2)
-
-            # Left bar
-            painter.setBrush(QBrush(QColor(196, 181, 253)))
-            painter.drawRoundedRect(QRectF(cx_bars - bar_gap - bar_w / 2.0, cy - h_outer / 2.0, bar_w, h_outer), 1.2, 1.2)
-
-            # Right bar
-            painter.drawRoundedRect(QRectF(cx_bars + bar_gap - bar_w / 2.0, cy - h_outer / 2.0, bar_w, h_outer), 1.2, 1.2)
-
+        # Razor-thin 1px translucent glass rim
+        if self.current_state == STATE_PASTED:
+            rim_color = QColor(16, 185, 129, 195)
+        elif self._is_hovered:
+            rim_color = QColor(255, 255, 255, 58)
         else:
-            # ─────────────────────────────────────────────────────────────
-            # 2. ACTIVE 3-SEGMENT RECORDING BAR (Reference Image Layout)
-            # ─────────────────────────────────────────────────────────────
-            h = self.btn_size
+            rim_color = QColor(255, 255, 255, 34)
 
-            # Segment A: Left Circle (Cancel [X])
-            x_left = self.pad_x
-            left_rect = QRectF(x_left, y, self.btn_size, self.btn_size)
-            cx_left = left_rect.center().x()
-            cy_left = left_rect.center().y()
+        painter.setPen(QPen(rim_color, 1.0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(pill_path)
 
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QBrush(COLOR_BG_LILAC))
-            painter.drawEllipse(left_rect)
+        # ── 3. Content: Pure Waveform / Shimmer / Checkmark ───────────────
+        if self.current_state == STATE_PASTED:
+            # Minimalist centered emerald checkmark flash
+            pen_ok = QPen(
+                COLOR_EMERALD,
+                2.0,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+            painter.setPen(pen_ok)
+            painter.drawLine(QPointF(cx_mid - 4.8, cy_mid + 0.4), QPointF(cx_mid - 1.2, cy_mid + 3.8))
+            painter.drawLine(QPointF(cx_mid - 1.2, cy_mid + 3.8), QPointF(cx_mid + 5.2, cy_mid - 3.6))
+            return
 
-            # Draw 'X' icon
-            pen_x = QPen(COLOR_DARK_PLUM, 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
-            painter.setPen(pen_x)
-            d = 4.8
-            painter.drawLine(cx_left - d, cy_left - d, cx_left + d, cy_left + d)
-            painter.drawLine(cx_left - d, cy_left + d, cx_left + d, cy_left - d)
+        # Smoothly reveal subtle monochrome × on the left cap ONLY when hovered while recording
+        hover_a = self._hover_alpha if self.current_state == STATE_RECORDING else 0.0
+        wave_shift_x = 7.5 * hover_a
 
-            # Segment B: Middle Capsule Pill (Live Waveform)
-            x_mid = x_left + self.btn_size + self.gap
-            mid_rect = QRectF(x_mid, y, self.pill_w, self.pill_h)
-            corner_r = self.pill_h / 2.0
+        if hover_a > 0.02:
+            left_rect = self._left_btn_rect()
+            cx_l = left_rect.center().x()
+            cy_l = left_rect.center().y()
+            cancel_hovered = self._hover_zone == "cancel"
 
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QBrush(COLOR_BG_LILAC))
-            mid_path = QPainterPath()
-            mid_path.addRoundedRect(mid_rect, corner_r, corner_r)
-            painter.drawPath(mid_path)
+            base_col = COLOR_CANCEL_HOVER if cancel_hovered else COLOR_CANCEL_IDLE
+            icon_col = QColor(base_col.red(), base_col.green(), base_col.blue(), int(base_col.alpha() * hover_a))
+            painter.setPen(QPen(icon_col, 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            d = 3.3
+            painter.drawLine(QPointF(cx_l - d, cy_l - d), QPointF(cx_l + d, cy_l + d))
+            painter.drawLine(QPointF(cx_l - d, cy_l + d), QPointF(cx_l + d, cy_l - d))
 
-            cx_mid = mid_rect.center().x()
-            cy_mid = mid_rect.center().y()
+        # Centered 11 crisp rounded vertical waveform bars (zero text, zero badges)
+        bar_w = 2.2
+        bar_step = 5.0 if hover_a < 0.02 else (5.0 - 0.65 * hover_a)
+        total_wave_w = (self.num_bars - 1) * bar_step + bar_w
+        wave_start_x = (cx_mid - total_wave_w / 2.0) + wave_shift_x
+        mid_idx = (self.num_bars - 1) / 2.0
 
-            bar_spacing = 4.6
-            wave_bar_w = 2.4
-            total_waveform_w = (self.num_bars - 1) * bar_spacing
-            start_bx = cx_mid - (total_waveform_w / 2.0)
-
-            pen_wave = QPen(COLOR_DARK_PLUM, wave_bar_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
-            painter.setPen(pen_wave)
+        painter.setPen(Qt.PenStyle.NoPen)
+        for i in range(self.num_bars):
+            bx = wave_start_x + i * bar_step
+            edge_ratio = abs(i - mid_idx) / mid_idx
 
             if self.current_state == STATE_RECORDING:
-                # Live dynamic voice audio bars
-                max_wave_h = 16.0
-                for i in range(self.num_bars):
-                    bx = start_bx + i * bar_spacing
-                    bh = max(2.5, self.audio_bars[i] * max_wave_h)
-                    painter.drawLine(bx, cy_mid - bh / 2.0, bx, cy_mid + bh / 2.0)
-
+                bh = max(2.8, self.audio_bars[i] * 16.5)
+                bar_color = self._blend_color(COLOR_WAVE_CENTER, COLOR_WAVE_OUTER, edge_ratio * 0.75)
             elif self.current_state == STATE_TRANSCRIBING:
-                # Smooth shimmer pulse
-                for i in range(self.num_bars):
-                    bx = start_bx + i * bar_spacing
-                    phase_offset = math.sin(self.pulse_phase * 3 + i * 0.5)
-                    bh = max(2.5, 3.5 + 4.5 * max(0.0, phase_offset))
-                    painter.drawLine(bx, cy_mid - bh / 2.0, bx, cy_mid + bh / 2.0)
-
+                # Minimal flowing white shimmer across the bars
+                wave = (math.sin(self.pulse_phase * 2.9 - i * 0.55) + 1.0) / 2.0
+                bh = 2.8 + (wave ** 1.6) * 10.5
+                alpha = int(95 + 155 * wave)
+                bar_color = QColor(248, 250, 252, alpha)
             else:
-                # Resting tapered dots
-                static_heights = [2.0, 2.5, 4.0, 7.0, 10.0, 13.0, 15.0, 13.0, 10.0, 7.0, 4.0, 2.5, 2.0]
-                for i in range(min(self.num_bars, len(static_heights))):
-                    bx = start_bx + i * bar_spacing
-                    bh = static_heights[i]
-                    painter.drawLine(bx, cy_mid - bh / 2.0, bx, cy_mid + bh / 2.0)
+                taper = max(0.25, 1.0 - edge_ratio * 0.7)
+                bh = 2.6 + taper * 5.0
+                bar_color = QColor(226, 232, 240, 150)
 
-            # Segment C: Right Circle (Done / Checkmark [✓])
-            x_right = x_mid + self.pill_w + self.gap
-            right_rect = QRectF(x_right, y, self.btn_size, self.btn_size)
-            cx_right = right_rect.center().x()
-            cy_right = right_rect.center().y()
-
-            right_bg = COLOR_PURPLE_BTN
-            if self.current_state == STATE_PASTED:
-                right_bg = QColor("#10B981")  # Emerald green flash
-
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QBrush(right_bg))
-            painter.drawEllipse(right_rect)
-
-            # Draw Checkmark '✓'
-            pen_check = QPen(COLOR_WHITE, 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
-            painter.setPen(pen_check)
-            painter.drawLine(cx_right - 4.5, cy_right + 0.5, cx_right - 0.8, cy_right + 4.2)
-            painter.drawLine(cx_right - 0.8, cy_right + 4.2, cx_right + 5.5, cy_right - 3.2)
+            painter.setBrush(QBrush(bar_color))
+            bar_rect = QRectF(bx, cy_mid - bh / 2.0, bar_w, bh)
+            painter.drawRoundedRect(bar_rect, bar_w / 2.0, bar_w / 2.0)

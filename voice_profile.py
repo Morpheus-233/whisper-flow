@@ -1,8 +1,18 @@
+import copy
 import json
 import os
 import re
 import sys
 from config import get_app_data_dir
+
+VALID_STYLES = ("professional", "casual")
+
+
+def normalize_style(style_name: str | None) -> str:
+    """Normalizes any style name to ONLY 'casual' or 'professional'."""
+    if isinstance(style_name, str) and style_name.strip().lower() == "casual":
+        return "casual"
+    return "professional"
 
 def get_profile_path() -> str:
     """Returns the path to voice_profile.json, migrating legacy profile if running frozen."""
@@ -50,26 +60,24 @@ DEFAULT_PROFILE = {
         "whisper flow": "Whisper Flow",
         "better whisper": "BetterWispr"
     },
-    "active_style": "raw",  # raw, professional, casual, code, custom
+    "active_style": "professional",  # professional, casual
     "app_aware_enabled": False,
     "custom_persona_prompt": "You are my personal speech writing assistant. Keep sentences clear, concise, and punchy without altering my core meaning.",
     "ollama_enabled": False,
     "ollama_model": "qwen3.5:9b-q4_K_M",
+    "regex_rules": [],
     "acoustic_settings": {
         "mic_gain_multiplier": 1.0,
         "calibrated_noise_floor": 0.005,
         "speaking_wpm": 130
     },
     "app_rules": {
-        "code": [
-            "code", "visual studio", "terminal", "powershell", "cmd",
-            "wezterm", "alacritty", "mintty", "nvim", "vim", "sublime", "pycharm", "intellij"
-        ],
         "casual": [
             "discord", "slack", "telegram", "whatsapp", "signal", "messages", "messenger", "twitter", "x.com"
         ],
         "professional": [
-            "winword", "word", "outlook", "excel", "powerpnt", "powerpoint", "notion", "docs.google", "gmail"
+            "winword", "word", "outlook", "excel", "powerpnt", "powerpoint", "notion", "docs.google", "gmail",
+            "code", "visual studio", "terminal", "powershell", "wezterm", "pycharm"
         ]
     }
 }
@@ -86,18 +94,45 @@ class VoiceProfileManager:
             cls._instance = cls()
         return cls._instance
 
+    @staticmethod
+    def _migrate_profile(profile: dict) -> dict:
+        """Auto-migrates legacy styles ('code', 'developer', 'raw', 'custom') to 'professional'."""
+        profile["active_style"] = normalize_style(profile.get("active_style"))
+
+        # Migrate app_rules so only 'casual' and 'professional' keys exist
+        raw_rules = profile.get("app_rules")
+        if isinstance(raw_rules, dict):
+            migrated_rules = {"casual": [], "professional": []}
+            for style_key, keywords in raw_rules.items():
+                if not isinstance(keywords, list):
+                    continue
+                target_style = normalize_style(style_key)
+                target_list = migrated_rules[target_style]
+                for kw in keywords:
+                    kw_str = str(kw).strip().lower()
+                    if kw_str and kw_str not in target_list:
+                        target_list.append(kw_str)
+            profile["app_rules"] = migrated_rules
+        else:
+            profile["app_rules"] = copy.deepcopy(DEFAULT_PROFILE["app_rules"])
+
+        if not isinstance(profile.get("regex_rules"), list):
+            profile["regex_rules"] = []
+
+        return profile
+
     def load_profile(self):
         profile_file = get_profile_path()
         if os.path.exists(profile_file):
             try:
                 with open(profile_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                    profile = DEFAULT_PROFILE.copy()
+                    profile = copy.deepcopy(DEFAULT_PROFILE)
                     profile.update(data)
-                    return profile
+                    return self._migrate_profile(profile)
             except Exception as e:
                 print(f"[VoiceProfile] Error loading voice profile: {e}")
-        prof = DEFAULT_PROFILE.copy()
+        prof = copy.deepcopy(DEFAULT_PROFILE)
         if getattr(sys, "frozen", False) and not os.path.exists(profile_file):
             try:
                 with open(profile_file, "w", encoding="utf-8") as f:
@@ -328,10 +363,10 @@ class VoiceProfileManager:
         return pattern.sub(lambda m: reps_lower.get(m.group(0).lower(), m.group(0)), text)
 
     def get_active_style(self):
-        return self.profile.get("active_style", "professional")
+        return normalize_style(self.profile.get("active_style", "professional"))
 
     def set_active_style(self, style_name):
-        self.profile["active_style"] = style_name
+        self.profile["active_style"] = normalize_style(style_name)
         self.save_profile()
 
     def get_effective_style(self, window_title="", window_class=""):
@@ -348,9 +383,52 @@ class VoiceProfileManager:
         for style, keywords in app_rules.items():
             for kw in keywords:
                 if kw in target_str:
-                    return style
+                    return normalize_style(style)
 
         return self.get_active_style()
+
+    def get_regex_rules(self) -> list[dict]:
+        rules = self.profile.get("regex_rules", [])
+        return rules if isinstance(rules, list) else []
+
+    def add_regex_rule(
+        self,
+        name: str,
+        pattern: str,
+        replacement: str,
+        case_insensitive: bool = True,
+        enabled: bool = True,
+    ) -> dict:
+        rule = {
+            "name": str(name).strip() or "Rule",
+            "pattern": str(pattern),
+            "replacement": str(replacement),
+            "case_insensitive": bool(case_insensitive),
+            "enabled": bool(enabled),
+        }
+        rules = self.get_regex_rules()
+        rules.append(rule)
+        self.profile["regex_rules"] = rules
+        self.save_profile()
+        return rule
+
+    def set_regex_rule_enabled(self, index: int, enabled: bool):
+        rules = self.get_regex_rules()
+        if 0 <= index < len(rules):
+            rules[index]["enabled"] = bool(enabled)
+            self.profile["regex_rules"] = rules
+            self.save_profile()
+
+    def remove_regex_rule(self, index: int):
+        rules = self.get_regex_rules()
+        if 0 <= index < len(rules):
+            rules.pop(index)
+            self.profile["regex_rules"] = rules
+            self.save_profile()
+
+    def set_regex_rules(self, rules: list[dict]):
+        self.profile["regex_rules"] = list(rules) if isinstance(rules, list) else []
+        self.save_profile()
 
     def get_acoustic_settings(self):
         return self.profile.get("acoustic_settings", DEFAULT_PROFILE["acoustic_settings"])

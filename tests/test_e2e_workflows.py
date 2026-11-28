@@ -71,11 +71,11 @@ class TestCrossFeatureCombinations(unittest.TestCase):
 
         try:
             mgr.profile["app_aware_enabled"] = True
-            mgr.profile["active_style"] = "raw"
+            mgr.profile["active_style"] = "casual"
 
-            # 1. Developer context: Terminal / VS Code
+            # 1. IDE / Terminal context maps to professional (only professional & casual exist)
             style_ide = mgr.get_effective_style(window_title="whisper-flow — Visual Studio Code", window_class="Chrome_WidgetWin_1")
-            self.assertEqual(style_ide, "code")
+            self.assertEqual(style_ide, "professional")
 
             # 2. Casual context: Discord / Slack
             style_chat = mgr.get_effective_style(window_title="general | Discord", window_class="Chrome_WidgetWin_1")
@@ -87,7 +87,7 @@ class TestCrossFeatureCombinations(unittest.TestCase):
 
             # 4. Unknown context defaults to active_style
             style_other = mgr.get_effective_style(window_title="Calculator", window_class="ApplicationFrameWindow")
-            self.assertEqual(style_other, "raw")
+            self.assertEqual(style_other, "casual")
         finally:
             mgr.profile["app_aware_enabled"] = original_app_aware
             mgr.profile["active_style"] = original_style

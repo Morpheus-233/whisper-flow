@@ -37,8 +37,11 @@ WhisperFlow_App/
 config.json
 voice_profile.json
 
-# Scratch files
+# Scratch & agent files
 scratch/
+logs/
+.agents/
+.pytest_cache/
 
 # IDE and operating system artifacts
 .vscode/

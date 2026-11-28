@@ -256,14 +256,33 @@ class WhisperEngine:
             body_parts.append(str(value).encode("utf-8"))
             body_parts.append(b"\r\n")
 
-        add_field("model", "whisper-large-v3-turbo")
+        is_hinglish = (not language) or (language.lower() in ("auto", "none", "hinglish", "hi-en"))
+
+        # Use full whisper-large-v3 for Hinglish (dramatically better Hindi/English
+        # verbatim retention without translating Hindi to English); use ultra-fast
+        # whisper-large-v3-turbo for English-only mode.
+        groq_whisper_model = "whisper-large-v3" if is_hinglish else "whisper-large-v3-turbo"
+        add_field("model", groq_whisper_model)
         add_field("response_format", "json")
         add_field("temperature", "0.0")
-        if initial_prompt:
-            add_field("prompt", initial_prompt)
 
-        # Omit language field if None/auto/hinglish so Whisper auto-detects English vs Hindi phonemes
-        if language and language.lower() not in ("auto", "none", "hinglish"):
+        # Build language-appropriate Whisper prompt:
+        # In Hinglish mode, an English-only prompt biases Whisper into translating
+        # Hindi speech into English. Prepending a brief Devanagari+Hinglish verbatim
+        # anchor keeps Hindi verbatim while still biasing custom technical vocabulary.
+        effective_prompt = initial_prompt or ""
+        if is_hinglish:
+            hinglish_anchor = "हिन्दी और English (Hinglish) verbatim: मैं ठीक हूँ, क्या हाल है, भाई, कल मिलते हैं."
+            if effective_prompt:
+                effective_prompt = f"{hinglish_anchor} {effective_prompt}"
+            else:
+                effective_prompt = hinglish_anchor
+
+        if effective_prompt:
+            add_field("prompt", effective_prompt[:896])
+
+        # Omit language field in Hinglish mode so Whisper detects Hindi + English phonemes naturally
+        if not is_hinglish and language:
             add_field("language", language.lower())
 
         # Audio file field

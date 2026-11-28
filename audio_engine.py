@@ -3,6 +3,7 @@ import numpy as np
 import threading
 import time
 
+
 class AudioEngine:
     def __init__(self, sample_rate=16000, device_index=None):
         self.sample_rate = sample_rate
@@ -14,14 +15,81 @@ class AudioEngine:
         self.current_rms = 0.0
         self.start_time = 0
 
-    def get_input_devices(self):
-        """Returns list of available audio input devices."""
+        # Thread-safe audio input device cache (eliminates 3-5s PortAudio cold-open stall)
+        self._cached_input_devices = None
+        self._devices_lock = threading.Lock()
+        self._is_warming_devices = False
+        self._device_ready_callbacks = []
+
+    def get_cached_input_devices(self):
+        """Non-blocking cache lookup. Returns a shallow copy if cached, else None."""
+        with self._devices_lock:
+            if self._cached_input_devices is None:
+                return None
+            return list(self._cached_input_devices)
+
+    def prewarm_input_devices(self, on_ready=None):
+        """
+        Pre-warms PortAudio input device enumeration on a background daemon thread.
+        If already cached, immediately invokes on_ready(devices) if provided.
+        """
+        cached = None
+        with self._devices_lock:
+            if self._cached_input_devices is not None:
+                cached = list(self._cached_input_devices)
+            else:
+                if on_ready is not None:
+                    self._device_ready_callbacks.append(on_ready)
+                if self._is_warming_devices:
+                    return
+                self._is_warming_devices = True
+
+        if cached is not None:
+            if on_ready is not None:
+                on_ready(cached)
+            return
+
+        def _warm_worker():
+            devices = []
+            try:
+                devices = self.get_input_devices(force_refresh=True)
+            except Exception as e:
+                print(f"[AudioEngine] Error prewarming input devices: {e}")
+            finally:
+                with self._devices_lock:
+                    callbacks = list(self._device_ready_callbacks)
+                    self._device_ready_callbacks.clear()
+                    self._is_warming_devices = False
+
+            for cb in callbacks:
+                try:
+                    cb(list(devices))
+                except Exception as e:
+                    print(f"[AudioEngine] Error in prewarm callback: {e}")
+
+        threading.Thread(
+            target=_warm_worker,
+            name="AudioDevicePrewarm",
+            daemon=True,
+        ).start()
+
+    def get_input_devices(self, force_refresh: bool = False):
+        """Returns list of available audio input devices, using cached results unless force_refresh=True."""
+        if not force_refresh:
+            with self._devices_lock:
+                if self._cached_input_devices is not None:
+                    return list(self._cached_input_devices)
+
+        # Query PortAudio outside _devices_lock so get_cached_input_devices() never blocks
         devices = sd.query_devices()
         input_devices = []
         for i, dev in enumerate(devices):
             if dev.get('max_input_channels', 0) > 0:
                 input_devices.append((i, dev['name']))
-        return input_devices
+
+        with self._devices_lock:
+            self._cached_input_devices = list(input_devices)
+            return list(self._cached_input_devices)
 
     def _audio_callback(self, indata, frames, time_info, status):
         if status:

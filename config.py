@@ -9,13 +9,20 @@ DEFAULT_CONFIG = {
     "groq_api_key": "",
     "engine_mode": "groq",  # "groq" or "local"
     "language_mode": "hinglish",  # "hinglish" or "en"
-    "paste_mode": "instant_paste",  # Automatically inserts text directly into the target box
-    "global_hotkey": "ctrl+shift+space",
+    "paste_mode": "instant_paste",
+    "global_hotkey": "ctrl+shift+space",  # legacy compatibility
+    "primary_trigger": "mouse:middle",
+    "secondary_trigger": "key:ctrl+shift+space",
+    "trigger_mode": "hybrid",  # "hybrid" | "hold" | "toggle"
+    "suppress_trigger_input": True,
+    "preferences_hotkey": "key:ctrl+alt+comma",
+    "enable_spoken_symbols": True,
+    "enable_deep_regex_cleanup": True,
     "sound_effects": False,
     "window_x": None,
     "window_y": None,
     "input_device_index": None,
-    "auto_show_on_textbox": True
+    "auto_show_on_textbox": False,
 }
 
 def get_app_data_dir():
@@ -66,9 +73,14 @@ def load_config():
         try:
             with open(config_file, "r", encoding="utf-8") as f:
                 data = json.load(f)
-                config = DEFAULT_CONFIG.copy()
+            config = DEFAULT_CONFIG.copy()
+            if isinstance(data, dict):
                 config.update(data)
-                return config
+            # Ensure any missing new keys are filled from DEFAULT_CONFIG
+            for k, v in DEFAULT_CONFIG.items():
+                if k not in config:
+                    config[k] = v
+            return config
         except Exception as e:
             print(f"Error loading config: {e}")
     cfg = DEFAULT_CONFIG.copy()

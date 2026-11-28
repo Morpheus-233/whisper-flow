@@ -5,116 +5,78 @@
 [![Platform: Windows](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6.svg)](https://microsoft.com/windows)
 [![Engine: faster-whisper](https://img.shields.io/badge/Engine-faster--whisper%20(CTranslate2)-orange.svg)](https://github.com/SYSTRAN/faster-whisper)
 [![Cloud Engine: Groq](https://img.shields.io/badge/Cloud%20Engine-Groq%20API%20(Optional)-purple.svg)](https://groq.com)
-[![Local LLM: Ollama](https://img.shields.io/badge/LLM-Ollama%20(Optional)-blueviolet.svg)](https://ollama.com)
 
-A minimalist, high-performance voice dictation application for Windows featuring an expandable floating widget inspired by Wispr Flow, personalized voice calibration, custom vocabulary biasing, app-aware speech styles, and instant direct paste into any text box.
+A minimal, Wispr Flow–inspired voice dictation utility for Windows featuring a bottom-center dark obsidian waveform pill that stays completely hidden until triggered, remappable mouse/keyboard triggers with Win32 input suppression, bilingual **Hinglish (Hindi + English)** transcription, universal spoken symbols & custom regex rules, and instant paste into any app.
 
-Whisper Flow remains hidden until you focus an editable text input in any application, expands into an interactive recording bar with live soundwave visualization, transcribes speech with low latency, applies your selected speech style, and pastes the result directly into your active window.
+---
+
+## Highlights
+
+- **Ultra-Minimal Floating Pill (`96×30px`)**: Completely hidden when idle (never pops up on text boxes). Appears centered at the bottom of your active monitor only while recording/transcribing/pasting, with live waveform bars, hover-only cancel `×`, and global `Esc`-to-cancel.
+- **Universal Mouse & Keyboard Triggers + Input Suppression**:
+  - Bind **Mouse Button 3 (Middle)**, **Mouse 4 (Back)**, **Mouse 5 (Forward)**, any single key, or any modifier+key combo in 1 click inside Preferences.
+  - Supports **Wispr Hybrid** (hold to talk / double-tap to lock hands-free), **Hold-to-Talk**, and **Toggle** modes.
+  - Automatically suppresses the bound mouse/keyboard button while active so Middle Click never triggers browser auto-scroll and Side Buttons never trigger Browser Back/Forward.
+- **Two Clean Speech Styles**:
+  - **Professional**: Clean capitalization, punctuation, and structured prose.
+  - **Casual**: Strictly lowercase conversational chat with zero trailing full stops or formal commas — even across long paragraphs — while preserving acronyms, URLs, numbers, and dictated symbols.
+  - Optional **App-Aware Auto-Switch** (Casual in Discord/Slack/WhatsApp, Professional in Docs/Email/IDEs).
+- **True Bilingual Hinglish**:
+  - Uses Groq **`whisper-large-v3`** with bilingual verbatim priming + Stage 2 LLM Romanizer (with automatic 429 fallback and offline `FastDevanagariRomanizer` fallback) so Hindi speech becomes natural Romanized Hinglish instead of being translated into English.
+- **Spoken Symbols & Custom Regex Pattern Engine**:
+  - Balanced smart spoken symbols (`open/close parenthesis`, `in parentheses ...`, `asterisk`/`asterix`, `brackets`, `braces`, `quotes`, `colon`, `hashtag`, `at sign`, `new line`, `new paragraph`) plus deep verbal filler, stutter loop, and retraction cutting (`no wait`, `nahi wait`, `scratch that`).
+  - Editable **Custom Regex Rules** and a **Live Regex Sandbox** built directly into Preferences.
+- **Instant Preferences (<40ms)**:
+  - Open Preferences via **System Tray left-click**, **`Ctrl + Alt + ,`**, or re-launching the Desktop shortcut. Asynchronous PortAudio pre-warming eliminates cold-open lag.
 
 ---
 
 ## Transcription & Privacy Modes
 
-Whisper Flow supports two complementary transcription engines, switchable at any time from Settings or the system tray:
+1. **Groq Cloud Mode (Recommended / 0% CPU & GPU)**:
+   - Stage 1: Groq `whisper-large-v3` (Hinglish) or `whisper-large-v3-turbo` (English-only).
+   - Stage 2: Groq LLM Romanizer & Stylist (`qwen/qwen3.8-27b` with automatic fallback to `openai/gpt-oss-20b` / `openai/gpt-oss-120b`).
+   - Audio and text leave your machine only when Groq Cloud mode is active with an API key configured in Preferences.
 
-1. **Local Mode (Default / Offline)**:
-   - Uses `faster-whisper` (CTranslate2) running 100% locally on your machine.
-   - Hardware acceleration: automatically utilizes NVIDIA CUDA when available, with instant fallback to CPU (`int8`).
-   - Downloads the Whisper model on first use (default: `base`). A tray notification displays progress during first-time download.
-   - **Privacy**: Zero audio or text data leaves your machine. Completely offline.
-
-2. **Groq Cloud Mode (Optional High Speed)**:
-   - Uses Groq Cloud API (`whisper-large-v3-turbo` for speech recognition and `qwen/qwen3.8-27b` / Llama models for style formatting).
-   - Enabled by pasting your Groq API key into Preferences.
-   - **Privacy Notice**: Audio and text leave your machine ONLY when Groq Cloud mode is active and an API key is provided.
+2. **Local CPU Mode (100% Offline)**:
+   - Uses `faster-whisper` (`int8`, CTranslate2) + instant CPU `FastDevanagariRomanizer` + deterministic pattern/style engine.
+   - Zero cloud calls; zero data leaves your machine.
 
 ---
 
-## Build the .exe (No Command Prompt)
+## Build the Standalone `.exe` (No Command Prompt)
 
-You can build a standalone, windowed `WhisperFlow.exe` that runs without any command prompt window. You never have to type a single terminal command.
-
-1. **Download the repository**:
-   - Click the green **Code** button on GitHub and select **Download ZIP**.
-   - Extract the downloaded ZIP file to any folder on your computer.
-
-2. **Run the One-Click Builder**:
-   - Double-click **`Build_WhisperFlow.bat`** in the extracted folder.
-   - A dark-themed builder window will appear showing live progress.
-   - *Python Check*: The builder automatically detects Python 3.10+. If Python is not installed, it offers to install Python 3.11 automatically via Windows Package Manager (`winget`) or opens python.org.
-   - *(Optional)* Check "Include NVIDIA GPU support" if you have an NVIDIA RTX/GTX graphics card and want GPU acceleration bundled.
-
-3. **Finished!**:
-   - The compiled standalone app is placed in `WhisperFlow_App\` in the repository root.
-   - A Desktop shortcut named **Whisper Flow** is created automatically.
-   - Click **Launch WhisperFlow** in the builder or launch via your Desktop shortcut.
-
-> [!NOTE]
-> **Windows SmartScreen**: Because the standalone executable is built locally on your machine and is self-signed, Windows SmartScreen may show an "unknown publisher" banner on first launch. Click **More info** and then **Run anyway**.
->
-> **Antivirus Software**: Antivirus or endpoint protection software may scrutinize keyboard listener and clipboard automation tools. Whisper Flow uses standard Windows UI Automation and synthetic input APIs (`pynput`, `uiautomation`, `pyautogui`) solely to detect focused text fields and insert transcribed text.
+1. Download or clone the repository.
+2. Double-click **`Build_WhisperFlow.bat`**.
+3. The standalone executable is built into `WhisperFlow_App\WhisperFlow.exe`, with Desktop, Start Menu (Windows Search), and App Paths shortcuts created automatically.
 
 ---
 
 ## Run from Source (Developers)
 
-If you prefer to run directly from source code:
+```bash
+git clone https://github.com/Morpheus-233/whisper-flow.git
+cd whisper-flow
+python -m venv .venv
+.\.venv\Scripts\activate
+pip install -r requirements.txt
+python app.py
+```
 
-1. **Clone the repository:**
-   ```bash
-   git clone https://github.com/Morpheus-233/whisper-flow.git
-   cd whisper-flow
-   ```
+### Run Tests
 
-2. **Create and activate a virtual environment:**
-   ```bash
-   python -m venv .venv
-   .\.venv\Scripts\activate
-   ```
-
-3. **Install dependencies:**
-   ```bash
-   pip install -r requirements.txt
-   ```
-
-4. **(Optional) Enable NVIDIA GPU Acceleration:**
-   ```bash
-   pip install nvidia-cublas-cu12 nvidia-cudnn-cu12
-   ```
-
-5. **(Optional) Enable Local LLM Styling with Ollama:**
-   Install [Ollama](https://ollama.com) on Windows and pull your preferred model:
-   ```bash
-   ollama pull qwen3.5:9b-q4_K_M
-   ```
-
-6. **Launch:**
-   ```bash
-   python app.py
-   ```
+```bash
+pytest
+```
 
 ---
 
-## Usage
+## Configuration & Storage
 
-1. Click into any editable text box or terminal window.
-2. Click the **Whisper Flow widget** or press **`Ctrl + Shift + Space`** (default hotkey; `Ctrl + Alt + Space` also supported) to begin recording.
-3. Speak naturally. The waveform capsule visualizes live microphone levels.
-4. When finished:
-   - Click the checkmark button or press **`Ctrl + Shift + Space`** to transcribe and insert text.
-   - Click the cancel button (`X`) to discard the audio without transcribing.
-5. Quick Style Switch: Right-click the floating widget or tray icon to switch between **Professional**, **Casual**, **Developer**, **Raw Cleaned**, or **Custom Persona** styles.
-
----
-
-## Configuration and Preferences
-
-Access preferences by clicking the gear icon on the widget or right-clicking the system tray icon:
-- **General Tab**: Select Whisper model, audio input device, engine mode (Groq Cloud vs Local CPU), hotkey, and focus auto-show settings.
-- **Voice & Styles Tab**: Choose speech styles, toggle app-aware automatic style switching, configure local Ollama, and launch the Voice Calibration Wizard.
-- **Personal Dictionary Tab**: Add custom names, technical jargon, and phonetic auto-correction replacement rules.
-
-When running as a built executable, user preferences are stored in `%APPDATA%\WhisperFlow\config.json` and `%APPDATA%\WhisperFlow\voice_profile.json` (auto-migrated from older versions on first launch), surviving rebuilds and updates. Application diagnostic logs are written to `%APPDATA%\WhisperFlow\logs\app.log` with automatic API key redaction.
+When running the standalone executable, user preferences and logs are stored in `%APPDATA%\WhisperFlow\`:
+- `config.json` — Triggers, engine mode, language mode, API key, microphone selection, and symbol/cleanup toggles.
+- `voice_profile.json` — Active style (`professional` / `casual`), custom vocabulary, phonetic replacements, and custom regex rules.
+- `logs\app.log` — Diagnostic logs with automatic API key redaction.
 
 ---
 
@@ -122,26 +84,30 @@ When running as a built executable, user preferences are stored in `%APPDATA%\Wh
 
 ```text
 whisper-flow/
+├── assets/                      # App icons
+├── data/                        # Acoustic calibration sentences
+├── tests/                       # Unit and integration test suite
 ├── ui/
-│   ├── floating_widget.py       # Dynamic widget with recording waveform
-│   ├── settings_dialog.py       # Preferences dialog (General, Voice, Dictionary)
-│   ├── voice_training_dialog.py # Guided acoustic and cadence calibration wizard
-│   └── __init__.py
-├── app.py                       # Main application entry point, tray icon, and single-instance IPC
-├── audio_engine.py              # Audio recording and sounddevice stream
-├── config.py                    # Configuration management and %APPDATA% path resolution
-├── focus_detector.py            # Windows UI Automation text-box focus tracking
-├── paster.py                    # Text pasting and clipboard injection
-├── style_engine.py              # Speech styles and Hinglish transliteration
-├── text_cleaner.py              # Post-processing, verbal retractions, and stutter removal
-├── voice_profile.py             # Personal vocabulary, dictionary, and acoustic settings
-├── whisper_engine.py            # faster-whisper CTranslate2 & Groq Cloud engine
-├── Build_WhisperFlow.bat        # One-click standalone builder entry point
-├── build_gui.py                 # Tkinter progress window and build executor
-├── WhisperFlow.spec             # Committed PyInstaller specification
-├── create_desktop_shortcut.py   # Desktop shortcut generator
-├── requirements.txt             # Python package dependencies
-└── README.md
+│   ├── floating_widget.py       # Minimal bottom-center obsidian waveform pill
+│   ├── settings_dialog.py       # 4-tab Preferences modal + Live Regex Sandbox
+│   ├── theme_helper.py          # Windows DWM dark title bar styling
+│   └── voice_training_dialog.py # Acoustic calibration wizard
+├── app.py                       # Entry point, tray icon, single-instance IPC, pipeline
+├── audio_engine.py              # Sounddevice recording + async PortAudio caching
+├── calibration_engine.py        # Acoustic & phonetic calibration helpers
+├── config.py                    # Configuration loader & %APPDATA% persistence
+├── input_trigger.py             # Global Win32 mouse/keyboard hooks, suppression & Hybrid/Hold/Toggle
+├── paster.py                    # Instant focus-preserving clipboard paste
+├── pattern_engine.py            # Universal spoken symbols, deep cleanup & custom regex engine
+├── style_engine.py              # Professional/Casual styling & Hinglish Romanizer
+├── text_cleaner.py              # Speech cleaning & Casual formatter
+├── voice_profile.py             # Personal dictionary, phonetic memory & regex rules
+├── whisper_engine.py            # Groq Cloud & local faster-whisper Stage 1 engine
+├── Build_WhisperFlow.bat        # One-click standalone builder
+├── build_gui.py                 # Standalone build GUI/CLI
+├── create_desktop_shortcut.py   # Desktop, Start Menu & App Paths registration
+├── WhisperFlow.spec             # PyInstaller specification
+└── requirements.txt
 ```
 
 ---

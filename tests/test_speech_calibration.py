@@ -238,9 +238,9 @@ class TestPhoneticMapperAndVoiceProfile(unittest.TestCase):
             self.assertIn("PySide6", prompt)
             self.assertIn("Hinglish", prompt)
 
-            # Case B: Empty custom words returns None
+            # Case B: Empty custom words (and no replacements) returns None
             mgr.profile["custom_words"] = []
-            self.assertIsNone(mgr.get_initial_prompt())
+            self.assertIsNone(mgr.get_initial_prompt(include_replacements=False))
 
             # Case C: Extreme length truncation test (Tier 2)
             large_vocab = [f"TechnicalKeyword_{i}" for i in range(200)]

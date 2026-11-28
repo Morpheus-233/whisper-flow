@@ -1,5 +1,13 @@
 import re
 
+from pattern_engine import (
+    apply_deep_regex_cleanup,
+    apply_spoken_symbols,
+    clean_verbal_retractions,
+    deduplicate_loops,
+)
+
+
 def clean_speech_retractions(text: str) -> str:
     """
     Detects and eliminates spoken retractions, false starts, and verbal self-corrections.
@@ -10,33 +18,7 @@ def clean_speech_retractions(text: str) -> str:
       'kal subah 4 baje nahi wait 5 baje' -> 'kal subah 5 baje'
       'meet at 4am no no no 6am' -> 'meet at 6am'
     """
-    if not text:
-        return ""
-
-    # Split markers for verbal self-corrections
-    retraction_pattern = r'\b(?:no\s+no(?:\s+no)+|no\s+wait|wait\s+no|scratch\s+that|sorry\s+i\s+mean|nahi\s+wait|ruko\s+nahi|nah\s+wait|actually\s+wait|wait\s+actually|no\s+actually|or\s+rather)\b'
-    parts = re.split(retraction_pattern, text, flags=re.IGNORECASE)
-    if len(parts) > 1:
-        # Check if user retracted and stated a corrected thought
-        last_part = parts[-1].strip()
-        first_part = parts[0].strip()
-        if last_part:
-            # Check for partial corrections, e.g. "kal subah 4 baje nahi wait 5 baje"
-            # If the last part has only 1-3 words, attempt to splice it back into the preceding sentence context
-            last_tokens = last_part.split()
-            first_tokens = first_part.split()
-            if len(last_tokens) <= 3 and len(first_tokens) > len(last_tokens):
-                # E.g. "let us meet on wednesday" + "monday" -> "let us meet on monday"
-                return " ".join(first_tokens[:-len(last_tokens)] + last_tokens)
-            return last_part
-
-    # Single-word retraction 'actually' / 'scratch that'
-    single_retraction = r'\b(?:scratch\s+that|sorry\s+i\s+mean)\b'
-    parts_single = re.split(single_retraction, text, flags=re.IGNORECASE)
-    if len(parts_single) > 1 and parts_single[-1].strip():
-        return parts_single[-1].strip()
-
-    return text
+    return clean_verbal_retractions(text)
 
 
 def deduplicate_speech_loops(text: str) -> str:
@@ -47,13 +29,7 @@ def deduplicate_speech_loops(text: str) -> str:
       'in the, in the app' -> 'in the app'
       'this chat, this chat' -> 'this chat'
     """
-    if not text:
-        return ""
-    # Deduplicate 2-word stutters with optional comma/pause
-    text = re.sub(r'\b(\w+\s+\w+)\s*(?:,\s*)?\1\b', r'\1', text, flags=re.IGNORECASE)
-    # Deduplicate 1-word stutters with optional comma/pause
-    text = re.sub(r'\b(\w+)\s*(?:,\s*)?\1\b', r'\1', text, flags=re.IGNORECASE)
-    return text
+    return deduplicate_loops(text)
 
 
 def format_speech_lists(text: str) -> str:
@@ -91,34 +67,43 @@ def format_speech_lists(text: str) -> str:
     return text
 
 
-def clean_speech_text(text: str) -> str:
+def clean_speech_text(
+    text: str,
+    enable_symbols: bool = True,
+    enable_deep_cleanup: bool = True,
+) -> str:
     """
     Safe and gentle speech cleaner:
-    - Eliminates verbal retractions and false starts (e.g., 'let us meet on wednesday no wait on monday')
+    - Eliminates verbal retractions, false starts, multi-word loops, and vocal fillers via pattern_engine
+    - Converts spoken symbols when enable_symbols=True
     - Formats dynamic numbered/bullet lists if present
-    - Removes vocal fillers (um, uh, er, ah)
-    - Removes obvious immediate single-word stutters (e.g. 'the the' -> 'the', 'I I' -> 'I')
-    - Preserves ALL legitimate phrases and never deletes sentences or multi-word thoughts.
+    - Preserves newlines and ALL legitimate phrases
     """
     if not text:
         return ""
 
-    # Step 0: Smart retractions
-    cleaned = clean_speech_retractions(text.strip())
+    cleaned = text.strip()
 
-    # Step 0.5: Deduplicate speech loops & repeated restarts
-    cleaned = deduplicate_speech_loops(cleaned)
+    # Step 1: Deep regex cleanup (retractions, stutters, vocal & framed fillers)
+    if enable_deep_cleanup:
+        cleaned = apply_deep_regex_cleanup(cleaned)
+    else:
+        cleaned = clean_speech_retractions(cleaned)
+        cleaned = deduplicate_speech_loops(cleaned)
+        cleaned = re.sub(r'\b(um+|uh+|er|ah|eh)\b', '', cleaned, flags=re.IGNORECASE)
+        cleaned = deduplicate_speech_loops(cleaned)
 
-    # 1. Remove vocal hesitation sounds only
-    cleaned = re.sub(r'\b(um+|uh+|er|ah|eh)\b', '', cleaned, flags=re.IGNORECASE)
+    # Step 2: Spoken symbols (Balanced Smart Mode)
+    if enable_symbols:
+        cleaned = apply_spoken_symbols(cleaned)
 
-    # 2. Re-run deduplication to catch clean stutters after filler removal
-    cleaned = deduplicate_speech_loops(cleaned)
-
-    # 3. Clean up spaces and punctuation formatting
-    cleaned = re.sub(r'\s+', ' ', cleaned)
-    cleaned = re.sub(r'\s*([,\.?!;])', r'\1', cleaned)
-    cleaned = re.sub(r'([,\.?!;])\1+', r'\1', cleaned)
+    # Step 3: Clean up horizontal spaces and punctuation formatting while preserving \n
+    cleaned = re.sub(r'[ \t]+', ' ', cleaned)
+    cleaned = re.sub(r'[ \t]*\n[ \t]*', '\n', cleaned)
+    cleaned = re.sub(r'[ \t]*([,\.?!;])', r'\1', cleaned)
+    cleaned = re.sub(r'([,?!;])\1+', r'\1', cleaned)
+    cleaned = re.sub(r'(?<!\.)\.\.(?!\.)', '.', cleaned)
+    cleaned = re.sub(r'\.{4,}', '...', cleaned)
     cleaned = re.sub(r'^[,\.?!;:]+\s*', '', cleaned)
     cleaned = cleaned.strip()
 
@@ -126,8 +111,8 @@ def clean_speech_text(text: str) -> str:
     if '\n' not in cleaned:
         cleaned = format_speech_lists(cleaned)
 
-    # 4. Capitalize first letter
-    if cleaned and '\n' not in cleaned:
+    # Step 4: Capitalize first letter (single-line prose)
+    if cleaned and '\n' not in cleaned and cleaned[0].isalpha():
         cleaned = cleaned[0].upper() + cleaned[1:]
 
     return cleaned
@@ -136,15 +121,17 @@ def clean_speech_text(text: str) -> str:
 def format_casual_chat(text: str) -> str:
     """
     Format speech transcription for casual chat messaging:
-    - Strips trailing periods, exclamation marks, and formal commas.
+    - Strips robotic trailing periods, exclamation/question marks, and formal commas.
     - Converts formal title/sentence casing to relaxed natural lowercase chat text.
-    - Retains numbers and technical tokens, but removes robotic punctuation marks.
+    - Retains numbers, URLs, acronyms, technical tokens, intentional symbols
+      (*, (), [], {}, @, #, :, ;, /, \\, ->, =>, ₹, $, %, &), and line breaks (\\n).
     """
-    if not text or not re.search(r'[\w\u0900-\u097F]', text):
+    if not text or not text.strip():
         return ""
 
-    cleaned = clean_speech_retractions(text.strip())
-    cleaned = deduplicate_speech_loops(cleaned)
+    cleaned = apply_deep_regex_cleanup(text.strip())
+    if not cleaned:
+        return ""
 
     # 1. Protect URLs from punctuation removal
     urls = []
@@ -153,71 +140,76 @@ def format_casual_chat(text: str) -> str:
         return f"___URLTOKEN_{len(urls)-1}___"
     cleaned = re.sub(r'https?://[^\s]+', save_url, cleaned)
 
-    # 2. Remove vocal hesitation sounds
-    cleaned = re.sub(r'\b(um+|uh+|er|ah|eh)\b', '', cleaned, flags=re.IGNORECASE)
-
-    # 3. Remove immediate single-word stutters
-    cleaned = re.sub(r'\b(\w+)\s+\1\b', r'\1', cleaned, flags=re.IGNORECASE)
-
-    # 4. Replace semicolons and colons (excluding timestamps e.g. 10:30) with spaces
-    cleaned = re.sub(r';', ' ', cleaned)
-    cleaned = re.sub(r'(?<!\d):(?!\d)', ' ', cleaned)
-
-    # 5. Remove formal commas (commas not surrounded by digits)
+    # 2. Remove formal commas (commas not surrounded by digits)
     cleaned = re.sub(r'(?<!\d),(?!\d)|(?<=\D),(?=\d)|(?<=\d),(?=\D)', ' ', cleaned)
 
-    # 6. Remove exclamation and question marks
+    # 3. Remove robotic exclamation and question marks
     cleaned = re.sub(r'[!?]+', ' ', cleaned)
 
-    # 7. Remove quotes except contraction apostrophes (e.g. don\'t, it\'s)
+    # 4. Remove quotes except contraction apostrophes (e.g. don't, it's)
     cleaned = re.sub(r'["“”«»„]', '', cleaned)
     cleaned = re.sub(r"(?<![a-zA-Z])'|'(?![a-zA-Z])", '', cleaned)
 
-    # 8. Remove standalone/parenthetical dashes and ellipses
-    cleaned = re.sub(r'\s+[-—–]+\s+', ' ', cleaned)
+    # 5. Remove standalone/parenthetical dashes and ellipses (preserving ->, =>, and \n)
+    cleaned = re.sub(r'[ \t]+[-—–]+[ \t]+', ' ', cleaned)
     cleaned = re.sub(r'\.{2,}', ' ', cleaned)
 
-    # 9. Remove formal periods (at end of line, followed by whitespace, or preceded by whitespace)
+    # 6. Remove formal periods (at end of line, followed by whitespace, or preceded by whitespace)
     # Preserves decimals (3.14) and technical filenames/domains (app.py)
     cleaned = re.sub(r'\.+(?=\s|$)', '', cleaned)
     cleaned = re.sub(r'(?<=\s)\.+', '', cleaned)
 
-    # 10. Clean up extra spaces
-    cleaned = re.sub(r'\s+', ' ', cleaned).strip()
-
-    # 11. Strip any trailing punctuation
-    cleaned = cleaned.rstrip('.!?,;:~`')
-
-    # 12. Convert formal title/sentence casing to relaxed natural lowercase chat text
-    # Retaining numbers and technical tokens
-    tokens = cleaned.split(' ')
-    new_tokens = []
+    # 7. Process line by line to preserve \n and \n\n breaks
+    lines = cleaned.split('\n')
+    formatted_lines: list[str] = []
 
     # Check if the whole string was typed in ALL CAPS
-    is_all_caps = cleaned.isupper() and len([t for t in tokens if len(t) > 1]) > 1
+    alpha_tokens = [t for t in re.split(r'\s+', cleaned) if any(c.isalpha() for c in t) and len(t) > 1]
+    is_all_caps = bool(alpha_tokens) and all(t.isupper() for t in alpha_tokens) and len(alpha_tokens) > 1
 
-    for token in tokens:
-        if not token:
+    wrapper_chars = '()[]{}*:@#/\\`~^|<>₹$%&+-=;'
+
+    for line in lines:
+        # Collapse only horizontal whitespace (never \n)
+        line_clean = re.sub(r'[ \t]+', ' ', line).strip()
+        # Strip only robotic trailing periods/commas/!/?/~ (preserve :, ;, *, ), ], }, etc.)
+        line_clean = line_clean.rstrip('.!?,~')
+        if not line_clean:
+            formatted_lines.append("")
             continue
-        # Check for protected URL token
-        if token.startswith('___URLTOKEN_'):
-            new_tokens.append(token)
-        # Preserve code tokens with underscores or backticks
-        elif '_' in token or '`' in token:
-            new_tokens.append(token)
-        # Preserve tokens with digits (e.g. v1.2, int8, 3.14, $50, 100%)
-        elif any(c.isdigit() for c in token):
-            new_tokens.append(token)
-        # Acronyms (e.g. API, GPU, CPU, JSON) if not part of an all-caps sentence
-        elif not is_all_caps and token.isupper() and len(token) > 1:
-            new_tokens.append(token)
-        # camelCase (e.g. PySide6, iPhone, myFunction)
-        elif any(c.isupper() for c in token[1:]) and any(c.islower() for c in token):
-            new_tokens.append(token)
-        else:
-            new_tokens.append(token.lower())
 
-    result = ' '.join(new_tokens).strip()
+        tokens = line_clean.split(' ')
+        new_tokens = []
+        for token in tokens:
+            if not token:
+                continue
+            if token.startswith('___URLTOKEN_'):
+                new_tokens.append(token)
+                continue
+
+            core = token.strip(wrapper_chars)
+            if not core:
+                # Pure symbol token like "*", "()", "->", "=>"
+                new_tokens.append(token)
+            elif '_' in token or '`' in token:
+                # Preserve code tokens with underscores or backticks
+                new_tokens.append(token)
+            elif any(c.isdigit() for c in token):
+                # Preserve tokens with digits (e.g. v1.2, int8, 3.14, $50, 100%, 10:30)
+                new_tokens.append(token)
+            elif not is_all_caps and core.isupper() and len(core) > 1:
+                # Acronyms (e.g. API, GPU, CPU, JSON, (API), API:)
+                new_tokens.append(token)
+            elif any(c.isupper() for c in core[1:]) and any(c.islower() for c in core):
+                # camelCase (e.g. PySide6, iPhone, myFunction)
+                new_tokens.append(token)
+            else:
+                new_tokens.append(token.lower())
+
+        formatted_lines.append(' '.join(new_tokens).strip())
+
+    result = '\n'.join(formatted_lines)
+    result = re.sub(r'\n{3,}', '\n\n', result).strip('\n')
 
     # Restore URLs
     for idx, u in enumerate(urls):

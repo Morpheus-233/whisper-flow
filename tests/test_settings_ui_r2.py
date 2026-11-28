@@ -235,18 +235,23 @@ class TestSpeechStyleSelectionCards(unittest.TestCase):
         self.profile_mgr = VoiceProfileManager.get_instance()
 
     def test_style_switching_and_persistence(self):
-        """Selecting styles (casual, developer, professional, custom) persists in profile."""
+        """Selecting Professional/Casual persists; legacy styles migrate to professional."""
         original_style = self.profile_mgr.get_active_style()
 
         try:
-            for target_style in ["casual", "developer", "professional", "custom"]:
+            for target_style in ["casual", "professional"]:
                 self.profile_mgr.set_active_style(target_style)
                 self.assertEqual(self.profile_mgr.get_active_style(), target_style)
+
+            # Legacy removed styles safely normalize to professional
+            for legacy_style in ["developer", "code", "raw", "custom"]:
+                self.profile_mgr.set_active_style(legacy_style)
+                self.assertEqual(self.profile_mgr.get_active_style(), "professional")
         finally:
             self.profile_mgr.set_active_style(original_style)
 
     def test_style_cards_interactive_selection(self):
-        """Clicking a style card in SettingsDialog updates profile and emits style_changed."""
+        """Clicking Professional/Casual cards updates profile & emits style_changed; removed cards & Web Studio absent."""
         dlg = SettingsDialog(self.cfg, self.mock_audio, self.mock_whisper)
         original_style = self.profile_mgr.get_active_style()
 
@@ -254,6 +259,11 @@ class TestSpeechStyleSelectionCards(unittest.TestCase):
         dlg.style_changed.connect(lambda s: emitted_styles.append(s))
 
         try:
+            # Verify removed styles & Web Voice Studio are gone
+            self.assertFalse(hasattr(dlg, "card_developer"))
+            self.assertFalse(hasattr(dlg, "card_custom"))
+            self.assertFalse(hasattr(dlg, "studio_btn"))
+
             # Test casual
             dlg.card_casual.clicked.emit("casual")
             self.assertEqual(self.profile_mgr.get_active_style(), "casual")
@@ -261,31 +271,19 @@ class TestSpeechStyleSelectionCards(unittest.TestCase):
             self.assertFalse(dlg.card_professional._selected)
             self.assertIn("casual", emitted_styles)
 
-            # Test developer
-            dlg.card_developer.clicked.emit("developer")
-            self.assertEqual(self.profile_mgr.get_active_style(), "developer")
-            self.assertTrue(dlg.card_developer._selected)
-            self.assertFalse(dlg.card_casual._selected)
-            self.assertIn("developer", emitted_styles)
-
             # Test professional
             dlg.card_professional.clicked.emit("professional")
             self.assertEqual(self.profile_mgr.get_active_style(), "professional")
             self.assertTrue(dlg.card_professional._selected)
+            self.assertFalse(dlg.card_casual._selected)
             self.assertIn("professional", emitted_styles)
-
-            # Test custom
-            dlg.card_custom.clicked.emit("custom")
-            self.assertEqual(self.profile_mgr.get_active_style(), "custom")
-            self.assertTrue(dlg.card_custom._selected)
-            self.assertIn("custom", emitted_styles)
         finally:
             self.profile_mgr.set_active_style(original_style)
             dlg.close()
 
 
 class TestFloatingDockLiveBadges(unittest.TestCase):
-    """Unit tests for Floating Capsule Live Status Badges."""
+    """Unit tests for Wispr Dark Obsidian Pill & Live Status Badges."""
 
     @classmethod
     def setUpClass(cls):
@@ -300,10 +298,11 @@ class TestFloatingDockLiveBadges(unittest.TestCase):
         self.widget.close()
 
     def test_floating_widget_idle_state(self):
-        """FloatingWidget initializes in idle state with 64x34 geometry."""
+        """FloatingWidget initializes hidden in idle state with ultra-minimal Wispr pill geometry."""
         self.assertEqual(self.widget.current_state, STATE_IDLE)
-        self.assertEqual(self.widget.dock_w, 64)
-        self.assertEqual(self.widget.dock_h, 34)
+        self.assertEqual(self.widget.pill_w, 96)
+        self.assertEqual(self.widget.pill_h, 30)
+        self.assertFalse(self.widget.isVisible())
         self.assertTrue(self.widget.anim_timer.isActive())
 
     def test_update_status_badges_contract(self):
