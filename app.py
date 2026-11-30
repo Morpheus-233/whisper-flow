@@ -143,7 +143,7 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
 from config import load_config, save_config
 from audio_engine import AudioEngine
-from whisper_engine import WhisperEngine
+from whisper_engine import WhisperEngine, has_speech_energy, is_whisper_hallucination
 from paster import Paster
 from input_trigger import InputTriggerManager, format_binding_label
 from ui.floating_widget import (
@@ -508,6 +508,21 @@ class WhisperFlowApp:
             self.widget.hide()
             return
 
+        # Layer 1 silence guard: skip transcription & paste if recording had no voice energy
+        noise_floor = None
+        try:
+            acoustic = self.voice_profile.get_acoustic_settings()
+            if isinstance(acoustic, dict):
+                noise_floor = acoustic.get("calibrated_noise_floor")
+        except Exception:
+            noise_floor = None
+
+        if not has_speech_energy(audio_data, sample_rate=16000, noise_floor=noise_floor):
+            log_debug("[App] Silence detected (no voice energy) — skipping transcription and paste.")
+            self.widget.set_state(STATE_IDLE)
+            self.widget.hide()
+            return
+
         self.widget.set_state(STATE_TRANSCRIBING)
 
         target_hwnd = self.last_foreground_hwnd
@@ -566,7 +581,8 @@ class WhisperFlowApp:
 
     @Slot(str)
     def _handle_transcription_done(self, text):
-        if not text or not text.strip():
+        if not text or not text.strip() or is_whisper_hallucination(text):
+            log_debug("[App] Empty or hallucinated transcription filtered — nothing pasted.")
             self.widget.set_state(STATE_IDLE)
             self.widget.hide()
             return

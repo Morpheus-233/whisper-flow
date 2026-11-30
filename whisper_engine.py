@@ -1,5 +1,6 @@
 import os
 import sys
+import re
 import threading
 import uuid
 import io
@@ -13,6 +14,223 @@ import ctypes
 from config import load_config
 from faster_whisper import WhisperModel
 import ctranslate2
+
+# ---------------------------------------------------------------------------
+# 3-Layer Silence & Hallucination Guard Helpers
+# ---------------------------------------------------------------------------
+
+_STRAY_PUNCT_ONLY = frozenset({".", "..", "...", ",", ";", ":", "-", "—", "–", "!", "?", "♪", "♫", "•"})
+
+_HALLUCINATION_SUBSTRINGS = (
+    "amara.org",
+    "emira.org",
+    "subtitles by",
+    "subtitled by",
+    "captioned by",
+    "captions by",
+    "transcribed by",
+    "translated by",
+    "sous-titres",
+    "untertitel",
+    "mbc news",
+    "mbc 뉴스",
+    "हिन्दी और english (hinglish) verbatim",
+    "मैं ठीक हूँ, क्या हाल है, भाई, कल मिलते हैं",
+)
+
+_HALLUCINATION_EXACT = frozenset({
+    "thank you for watching",
+    "thanks for watching",
+    "thank you for watching my video",
+    "thanks for watching my video",
+    "please subscribe",
+    "like and subscribe",
+    "please like and subscribe",
+    "don't forget to subscribe",
+    "subscribe to my channel",
+    "see you in the next video",
+    "see you next time",
+    "bye bye",
+    "you",
+    "music",
+    "silence",
+    "blank_audio",
+    "blank audio",
+    "inaudible",
+    "applause",
+    "सदस्यता लें",
+    "देखने के लिए धन्यवाद",
+    "благодарю за просмотр",
+})
+
+_BRACKETED_NON_SPEECH_RE = re.compile(
+    r'^\s*[\[\(]\s*(?:music|silence|blank[_\s]audio|inaudible|no\s+speech|applause|laughter|background\s+noise|♪+)\s*[\]\)]\s*$',
+    re.IGNORECASE,
+)
+
+
+def has_speech_energy(audio_data, sample_rate: int = 16000, noise_floor: float | None = None) -> bool:
+    """
+    Layer 1: Fast energy-based Voice Activity check (<0.5ms on CPU).
+    Returns False for pure silence, flat room hum, or a single brief click transient
+    so Whisper is never invoked on silent recordings.
+    """
+    if audio_data is None or len(audio_data) == 0:
+        return False
+
+    arr = np.asarray(audio_data, dtype=np.float32).ravel()
+    if arr.size == 0:
+        return False
+
+    # Replace any NaN/Inf defensively
+    if not np.all(np.isfinite(arr)):
+        arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+
+    peak = float(np.max(np.abs(arr)))
+    if peak < 0.004:
+        return False
+
+    frame_len = max(1, int(sample_rate * 0.03))  # 30ms frames
+    n_frames = arr.size // frame_len
+    if n_frames == 0:
+        # Very short array (e.g. unit-test vector): pass if peak exceeds absolute silence floor
+        return peak >= 0.004
+
+    frames = arr[: n_frames * frame_len].reshape(n_frames, frame_len)
+    frame_rms = np.sqrt(np.mean(np.square(frames), axis=1))
+    max_rms = float(np.max(frame_rms))
+
+    if max_rms < 0.0025:
+        return False
+
+    # Conservative dynamic threshold clamped to [0.005, 0.015] so quiet speech always passes
+    if noise_floor is not None and noise_floor > 0:
+        speech_thresh = min(0.015, max(0.005, float(noise_floor) * 1.5))
+    else:
+        speech_thresh = 0.0055
+
+    active_frames = int(np.sum(frame_rms >= speech_thresh))
+    # Require >= 2 active 30ms frames (~60ms of voice) OR clear vocal peak >= 0.025
+    return active_frames >= 2 or peak >= 0.025
+
+
+def is_whisper_hallucination(text: str) -> bool:
+    """
+    Layer 3: Detects known Whisper silence/YouTube subtitle hallucinations,
+    non-speech tags, stray lone punctuation, and prompt echoes.
+    """
+    if not text or not isinstance(text, str):
+        return True
+
+    stripped = text.strip()
+    if not stripped:
+        return True
+
+    if stripped in _STRAY_PUNCT_ONLY:
+        return True
+
+    if _BRACKETED_NON_SPEECH_RE.match(stripped):
+        return True
+
+    lower = stripped.lower()
+    if lower.startswith("vocabulary:"):
+        return True
+
+    for sub in _HALLUCINATION_SUBSTRINGS:
+        if sub in lower:
+            return True
+
+    # Normalize punctuation for exact silence-phrase matching
+    norm = re.sub(r'[^\w\s\u0900-\u097F]', ' ', lower)
+    norm = re.sub(r'\s+', ' ', norm).strip()
+    if not norm:
+        # Allow intentional explicit symbols like "*", "()", "[]" while blocking lone "." / "..."
+        return stripped in _STRAY_PUNCT_ONLY
+
+    if norm in _HALLUCINATION_EXACT:
+        return True
+
+    return False
+
+
+# Short phrases that Whisper frequently hallucinates on low-energy noise/silence
+# when no_speech_prob is elevated (>= 0.35), but which are legitimate if clearly spoken.
+_SUSPICIOUS_PHANTOM_PHRASES = frozenset({
+    "thank you",
+    "thanks",
+    "thank you very much",
+    "amen",
+    "bye",
+    "goodbye",
+    "you",
+    "okay",
+    "ok",
+    "yeah",
+    "yes",
+    "no",
+    "hmm",
+    "hm",
+    "uh",
+    "um",
+    "oh",
+    "ah",
+    "so",
+    "the end",
+    "peace",
+    "धन्यवाद",
+    "शुक्रिया",
+})
+
+
+def filter_groq_segments(resp_data: dict) -> str:
+    """
+    Layer 2 + 3: Filters Groq verbose_json segments by no_speech_prob, avg_logprob,
+    compression_ratio, and hallucination patterns. Gracefully supports simple
+    {"text": "..."} payloads without segments.
+    """
+    if not isinstance(resp_data, dict):
+        return ""
+
+    segments = resp_data.get("segments")
+    if isinstance(segments, list) and len(segments) > 0:
+        kept_pieces: list[str] = []
+        for seg in segments:
+            if not isinstance(seg, dict):
+                continue
+            seg_text = str(seg.get("text", "")).strip()
+            if not seg_text:
+                continue
+
+            no_speech_prob = float(seg.get("no_speech_prob", 0.0) or 0.0)
+            avg_logprob = float(seg.get("avg_logprob", 0.0) or 0.0)
+            compression_ratio = float(seg.get("compression_ratio", 1.0) or 1.0)
+
+            # Reject high no-speech probability or low-confidence noise hallucinations
+            if no_speech_prob >= 0.72:
+                continue
+            if no_speech_prob >= 0.55 and avg_logprob < -0.9:
+                continue
+            if compression_ratio > 2.4:
+                continue
+            if is_whisper_hallucination(seg_text):
+                continue
+
+            # Reject classic short phantom phrases ("Thank you.", "Amen.") when Whisper
+            # itself reports elevated silence probability (>= 0.35)
+            norm_seg = re.sub(r'[^\w\s\u0900-\u097F]', ' ', seg_text.lower())
+            norm_seg = re.sub(r'\s+', ' ', norm_seg).strip()
+            if norm_seg in _SUSPICIOUS_PHANTOM_PHRASES and no_speech_prob >= 0.35:
+                continue
+
+            kept_pieces.append(seg_text)
+
+        text = " ".join(kept_pieces).strip()
+    else:
+        text = str(resp_data.get("text", "")).strip()
+
+    if is_whisper_hallucination(text):
+        return ""
+    return text
 
 # Ensure NVIDIA CUDA DLLs are found and loaded by CTranslate2 on Windows when using CUDA
 def setup_cuda_dlls():
@@ -235,6 +453,10 @@ class WhisperEngine:
         if len(audio_data) == 0:
             return ""
 
+        # Layer 1 silence guard inside Groq call: skip network request on silent audio
+        if len(audio_data) >= int(sample_rate * 0.15) and not has_speech_energy(audio_data, sample_rate=sample_rate):
+            return ""
+
         # Normalize audio if needed
         max_val = np.max(np.abs(audio_data))
         if max_val > 0.001 and max_val > 1.0:
@@ -263,7 +485,7 @@ class WhisperEngine:
         # whisper-large-v3-turbo for English-only mode.
         groq_whisper_model = "whisper-large-v3" if is_hinglish else "whisper-large-v3-turbo"
         add_field("model", groq_whisper_model)
-        add_field("response_format", "json")
+        add_field("response_format", "verbose_json")
         add_field("temperature", "0.0")
 
         # Build language-appropriate Whisper prompt:
@@ -315,10 +537,14 @@ class WhisperEngine:
             resp_data = json.loads(resp_body)
             if isinstance(resp_data, dict) and "error" in resp_data:
                 raise RuntimeError(f"Groq API returned error: {resp_data['error']}")
-            return resp_data.get("text", "").strip()
+            return filter_groq_segments(resp_data)
 
     def _transcribe_local(self, audio_data, initial_prompt=None, language=None):
         if len(audio_data) == 0:
+            return ""
+
+        # Layer 1 silence guard: skip local decoding on silent audio
+        if len(audio_data) >= int(16000 * 0.15) and not has_speech_energy(audio_data, sample_rate=16000):
             return ""
 
         if self.model is None:
@@ -355,9 +581,20 @@ class WhisperEngine:
 
         text_pieces = []
         for segment in segments:
-            text_pieces.append(segment.text.strip())
+            seg_text = str(getattr(segment, "text", "") or "").strip()
+            if not seg_text:
+                continue
+            no_speech = getattr(segment, "no_speech_prob", 0.0)
+            if isinstance(no_speech, (int, float)) and no_speech >= 0.75:
+                continue
+            if is_whisper_hallucination(seg_text):
+                continue
+            text_pieces.append(seg_text)
 
-        return " ".join(text_pieces).strip()
+        joined = " ".join(text_pieces).strip()
+        if is_whisper_hallucination(joined):
+            return ""
+        return joined
 
     def transcribe_stage1(
         self,
@@ -373,6 +610,10 @@ class WhisperEngine:
         Routes to Groq Cloud (whisper-large-v3-turbo) or local CPU int8 (base model).
         """
         if len(audio_data) == 0:
+            return ""
+
+        # Layer 1 silence guard inside Groq call: skip network request on silent audio
+        if len(audio_data) >= int(sample_rate * 0.15) and not has_speech_energy(audio_data, sample_rate=sample_rate):
             return ""
 
         # Auto-fetch personal dictionary initial prompt if not explicitly passed
@@ -422,6 +663,10 @@ class WhisperEngine:
         Stage 1 (Acoustic Capture) -> Stage 2 (Fast Romanizer & Stylist) -> Stage 3 (Deterministic Dict Guarantee).
         """
         if len(audio_data) == 0:
+            return ""
+
+        # Layer 1 silence guard inside Groq call: skip network request on silent audio
+        if len(audio_data) >= int(sample_rate * 0.15) and not has_speech_energy(audio_data, sample_rate=sample_rate):
             return ""
 
         # Stage 1: Acoustic Capture

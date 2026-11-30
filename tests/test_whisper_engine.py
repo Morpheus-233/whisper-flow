@@ -13,7 +13,12 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 
 import config
-from whisper_engine import WhisperEngine
+from whisper_engine import (
+    WhisperEngine,
+    has_speech_energy,
+    is_whisper_hallucination,
+    filter_groq_segments,
+)
 
 
 class TestWhisperEngineConfig(unittest.TestCase):
@@ -140,6 +145,110 @@ class TestWhisperEngineExecution(unittest.TestCase):
         self.assertTrue(np.max(np.abs(normalized_audio)) <= 1.0)
         self.assertFalse(np.any(np.isnan(normalized_audio)))
         self.assertFalse(np.any(np.isinf(normalized_audio)))
+
+
+class TestSilenceAndHallucinationGuard(unittest.TestCase):
+    """3-Layer Silence VAD, verbose_json confidence gate, and hallucination filter."""
+
+    def test_layer1_silence_and_low_hum_rejected(self):
+        # Pure zeros
+        self.assertFalse(has_speech_energy(np.zeros(16000, dtype=np.float32)))
+        # Very low ambient hum (< 0.004 peak)
+        rng = np.random.default_rng(7)
+        hum = rng.normal(0.0, 0.0005, 16000).astype(np.float32)
+        self.assertFalse(has_speech_energy(hum, noise_floor=0.005))
+
+    def test_layer1_real_speech_passes(self):
+        # Soft speech burst (~0.04 amplitude for 200ms inside 1s buffer)
+        audio = np.zeros(16000, dtype=np.float32)
+        t = np.linspace(0, 0.2, 3200, dtype=np.float32)
+        audio[4000:7200] = 0.04 * np.sin(2 * np.pi * 220 * t)
+        self.assertTrue(has_speech_energy(audio, noise_floor=0.005))
+
+    def test_layer2_verbose_json_filters_high_no_speech_prob(self):
+        # Classic Amara.org silence hallucination payload from Groq verbose_json
+        payload = {
+            "text": "Subtitles by the Amara.org community",
+            "segments": [
+                {
+                    "text": " Subtitles by the Amara.org community",
+                    "no_speech_prob": 0.92,
+                    "avg_logprob": -1.25,
+                    "compression_ratio": 1.0,
+                }
+            ],
+        }
+        self.assertEqual(filter_groq_segments(payload), "")
+
+    def test_layer2_verbose_json_keeps_real_speech_segments(self):
+        payload = {
+            "text": "Hello world",
+            "segments": [
+                {
+                    "text": " Hello world",
+                    "no_speech_prob": 0.05,
+                    "avg_logprob": -0.25,
+                    "compression_ratio": 1.1,
+                },
+                {
+                    "text": " Subtitles by the Amara.org community",
+                    "no_speech_prob": 0.88,
+                    "avg_logprob": -1.1,
+                    "compression_ratio": 1.0,
+                },
+            ],
+        }
+        self.assertEqual(filter_groq_segments(payload), "Hello world")
+
+    def test_layer2_suspicious_phantom_phrase_blocked_when_elevated_no_speech(self):
+        # Phantom "Thank you." / "Amen." with elevated no_speech_prob (>= 0.35) -> blocked
+        phantom = {
+            "text": "Thank you.",
+            "segments": [
+                {"text": " Thank you.", "no_speech_prob": 0.42, "avg_logprob": -0.35, "compression_ratio": 0.43}
+            ],
+        }
+        self.assertEqual(filter_groq_segments(phantom), "")
+
+        # Clearly spoken "Thank you." with low no_speech_prob (< 0.35) -> preserved!
+        spoken = {
+            "text": "Thank you.",
+            "segments": [
+                {"text": " Thank you.", "no_speech_prob": 0.04, "avg_logprob": -0.18, "compression_ratio": 0.8}
+            ],
+        }
+        self.assertEqual(filter_groq_segments(spoken), "Thank you.")
+
+    def test_layer3_hallucination_patterns_rejected(self):
+        hallucinations = [
+            "",
+            "   ",
+            ".",
+            "...",
+            "[MUSIC]",
+            "(silence)",
+            "Subtitles by the Amara.org community",
+            "subtitles by the emira.org community",
+            "Thank you for watching.",
+            "Thanks for watching!",
+            "Please subscribe",
+            "Vocabulary: PostgreSQL, Whisper Flow.",
+            "हिन्दी और English (Hinglish) verbatim: मैं ठीक हूँ, क्या हाल है, भाई, कल मिलते हैं.",
+        ]
+        for h in hallucinations:
+            self.assertTrue(is_whisper_hallucination(h), f"Should have filtered: {h!r}")
+
+    def test_layer3_real_speech_and_explicit_symbols_allowed(self):
+        valid = [
+            "hello how are you",
+            "main theek hoon bhai",
+            "check (*important)",
+            "*",
+            "()",
+            "thank you for watching over the kids while I was away",
+        ]
+        for v in valid:
+            self.assertFalse(is_whisper_hallucination(v), f"Should NOT filter: {v!r}")
 
 
 if __name__ == "__main__":
